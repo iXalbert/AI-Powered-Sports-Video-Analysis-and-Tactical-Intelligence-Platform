@@ -10,6 +10,7 @@ from backend.scoreboard_reader import ScoreboardReader
 from backend.camera_classifier import TacticalCameraFilter
 from backend.pitch_radar import (
     PitchHomographyMapper,
+    AutoPitchHomographyMapper,
     draw_2d_pitch_canvas,
     render_live_radar_frame
 )
@@ -79,7 +80,7 @@ class VideoAnalysisPipeline:
         color_hint_1: str = "Auto-detect",
         scoreboard_lab_0: np.ndarray | None = None,
         scoreboard_lab_1: np.ndarray | None = None,
-        max_sample_frames: int = 50
+        max_sample_frames: int = 15 #50
     ) -> TeamClassifier:
         classifier = TeamClassifier(outlier_threshold=72.0)
         cap = cv2.VideoCapture(input_path)
@@ -145,9 +146,12 @@ class VideoAnalysisPipeline:
             end_frame = int(min(video_info.total_frames, start_frame + fps * 60 * 15))
 
         total_target_frames = max(1, end_frame - start_frame)
-        frame_stride = 2 if total_target_frames > int(fps * 120) else 1
+        ## frame_stride = 2 if total_target_frames > int(fps * 120) else 1
 
-        # 1. Citire automată a tabelei de scor (coduri 3 litere + culori echipamente)
+        # Procesăm la ~12-15 FPS tactici (suficient pentru tracking fluid, de 2x-4x mai rapid)
+        frame_stride = max(2, int(round(fps / 12.5)))
+
+        # 1. Citire automată a tabelei de scor
         sb_info = self.scoreboard_reader.detect_from_video(input_path, start_frame, end_frame)
         t0_name, t1_name = team_names
         c0_hint, c1_hint = color_hints
@@ -195,14 +199,29 @@ class VideoAnalysisPipeline:
             progress_callback(20)
 
         hc = homography_corners or {}
-        mapper = PitchHomographyMapper(
-            frame_w=video_info.width,
-            frame_h=video_info.height,
-            top_left_pct=(hc.get("tl_x", 18.0), hc.get("tl_y", 22.0)),
-            top_right_pct=(hc.get("tr_x", 82.0), hc.get("tr_y", 22.0)),
-            bottom_right_pct=(hc.get("br_x", 98.0), hc.get("br_y", 94.0)),
-            bottom_left_pct=(hc.get("bl_x", 2.0), hc.get("bl_y", 94.0)),
-        )
+        use_auto_h = hc.get("auto_homography", True)
+        kp_model_path = os.path.join("models", "football_pitch_keypoints.pt")
+
+        if use_auto_h and "fotbal" in sport.lower():
+            mapper = AutoPitchHomographyMapper(
+                frame_w=video_info.width,
+                frame_h=video_info.height,
+                keypoint_model_path=kp_model_path,
+                device=self.device,
+                top_left_pct=(hc.get("tl_x", 18.0), hc.get("tl_y", 22.0)),
+                top_right_pct=(hc.get("tr_x", 82.0), hc.get("tr_y", 22.0)),
+                bottom_right_pct=(hc.get("br_x", 98.0), hc.get("br_y", 94.0)),
+                bottom_left_pct=(hc.get("bl_x", 2.0), hc.get("bl_y", 94.0)),
+            )
+        else:
+            mapper = PitchHomographyMapper(
+                frame_w=video_info.width,
+                frame_h=video_info.height,
+                top_left_pct=(hc.get("tl_x", 18.0), hc.get("tl_y", 22.0)),
+                top_right_pct=(hc.get("tr_x", 82.0), hc.get("tr_y", 22.0)),
+                bottom_right_pct=(hc.get("br_x", 98.0), hc.get("br_y", 94.0)),
+                bottom_left_pct=(hc.get("bl_x", 2.0), hc.get("bl_y", 94.0)),
+            )
 
         output_video_path = os.path.join(session_dir, "annotated_video.mp4")
         metadata_path = os.path.join(session_dir, "tracking_data.json")
@@ -264,7 +283,8 @@ class VideoAnalysisPipeline:
                 persist=True,
                 tracker=tracker_name,
                 classes=target_classes,
-                conf=0.16,
+                imgsz=640,
+                conf=0.18,
                 device=self.device,
                 verbose=False
             )[0]
@@ -274,8 +294,10 @@ class VideoAnalysisPipeline:
             ball_dets = all_dets[np.isin(all_dets.class_id, ball_class_ids)]
 
             is_tactical, cam_reason = cam_filter.classify_frame(frame, player_dets.xyxy)
+            detected_pitch_kps = []
             if is_tactical:
                 tactical_frames_count += 1
+                detected_pitch_kps = mapper.update_from_frame(frame)
             else:
                 ignored_closeup_frames_count += 1
 
@@ -316,6 +338,9 @@ class VideoAnalysisPipeline:
             team_norm_y = {0: [], 1: []}
             team_pixel_players = {0: [], 1: []}
             annotated = frame.copy()
+
+            for kx, ky in detected_pitch_kps:
+                cv2.circle(annotated, (kx, ky), 4, (0, 255, 120), -1)
 
             for i, xyxy in enumerate(player_dets.xyxy):
                 tid = int(player_dets.tracker_id[i]) if player_dets.tracker_id is not None else None
