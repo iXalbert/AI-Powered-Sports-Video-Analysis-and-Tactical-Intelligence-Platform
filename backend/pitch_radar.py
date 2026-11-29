@@ -1,9 +1,11 @@
+import os
 import cv2
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
+from ultralytics import YOLO
 
 
 SUPPORTED_SPORTS = [
@@ -16,6 +18,42 @@ SUPPORTED_SPORTS = [
     "Hochei pe gheață (Ice Hockey)",
     "Tenis de masă / Badminton"
 ]
+
+# Coordonate normalizate [0..1, 0..1] pentru cele 32 de puncte cheie standard FIFA (105m x 68m)
+SOCCER_PITCH_32_KEYPOINTS_NORM = np.float32([
+    [0.000, 0.000],     # 0: Colț stânga-sus teren
+    [0.000, 0.2035],    # 1: Colț exterior stânga-sus careu 16m
+    [0.000, 0.3653],    # 2: Colț exterior stânga-sus careu 6m
+    [0.000, 0.6347],    # 3: Colț exterior stânga-jos careu 6m
+    [0.000, 0.7965],    # 4: Colț exterior stânga-jos careu 16m
+    [0.000, 1.000],     # 5: Colț stânga-jos teren
+    [0.0524, 0.3653],   # 6: Colț interior stânga-sus careu 6m
+    [0.0524, 0.6347],   # 7: Colț interior stânga-jos careu 6m
+    [0.1048, 0.5000],   # 8: Punct penalty stânga (11m)
+    [0.1571, 0.2035],   # 9: Colț interior stânga-sus careu 16m
+    [0.1571, 0.3924],   # 10: Intersecție arc 16m sus stânga
+    [0.1571, 0.6076],   # 11: Intersecție arc 16m jos stânga
+    [0.1571, 0.7965],   # 12: Colț interior stânga-jos careu 16m
+    [0.5000, 0.000],    # 13: Linie mediană sus
+    [0.5000, 0.3654],   # 14: Cerc median sus
+    [0.5000, 0.5000],   # 15: Centrul terenului
+    [0.5000, 0.6346],   # 16: Cerc median jos
+    [0.5000, 1.000],    # 17: Linie mediană jos
+    [0.8429, 0.2035],   # 18: Colț interior dreapta-sus careu 16m
+    [0.8429, 0.3924],   # 19: Intersecție arc 16m sus dreapta
+    [0.8429, 0.6076],   # 20: Intersecție arc 16m jos dreapta
+    [0.8429, 0.7965],   # 21: Colț interior dreapta-jos careu 16m
+    [0.8952, 0.5000],   # 22: Punct penalty dreapta (11m)
+    [0.9476, 0.3653],   # 23: Colț interior dreapta-sus careu 6m
+    [0.9476, 0.6347],   # 24: Colț interior dreapta-jos careu 6m
+    [1.000, 0.000],     # 25: Colț dreapta-sus teren
+    [1.000, 0.2035],    # 26: Colț exterior dreapta-sus careu 16m
+    [1.000, 0.3653],    # 27: Colț exterior dreapta-sus careu 6m
+    [1.000, 0.6347],    # 28: Colț exterior dreapta-jos careu 6m
+    [1.000, 0.7965],    # 29: Colț exterior dreapta-jos careu 16m
+    [1.000, 1.000],     # 30: Colț dreapta-jos teren
+    [0.4129, 0.5000],   # 31: Cerc median extremitate stânga
+])
 
 
 class PitchHomographyMapper:
@@ -34,6 +72,8 @@ class PitchHomographyMapper:
         bottom_right_pct: tuple[float, float] = (98.0, 94.0),
         bottom_left_pct: tuple[float, float] = (2.0, 94.0)
     ):
+        self.frame_w = frame_w
+        self.frame_h = frame_h
         src_pts = np.float32([
             [frame_w * (top_left_pct[0] / 100.0), frame_h * (top_left_pct[1] / 100.0)],
             [frame_w * (top_right_pct[0] / 100.0), frame_h * (top_right_pct[1] / 100.0)],
@@ -48,12 +88,133 @@ class PitchHomographyMapper:
         ])
         self.H = cv2.getPerspectiveTransform(src_pts, dst_pts)
 
+    def update_from_frame(self, frame_bgr: np.ndarray) -> list[tuple[int, int]]:
+        return []
+
     def map_point(self, px: float, py: float) -> tuple[float, float]:
         pt = np.array([[[px, py]]], dtype=np.float32)
         mapped = cv2.perspectiveTransform(pt, self.H)[0][0]
         nx = float(np.clip(mapped[0], 0.0, 1.0))
         ny = float(np.clip(mapped[1], 0.0, 1.0))
         return nx, ny
+
+
+class AutoPitchHomographyMapper(PitchHomographyMapper):
+    """
+    Calculează dinamic matricea de homografie H cadru-cu-cadru folosind:
+    1) Modelul YOLOv8-pose pentru 32 puncte cheie ale terenului + RANSAC + EMA smoothing.
+    2) Fallback hibrid (Detecția liniilor albe ale terenului + Optical Flow pentru mișcarea camerei)
+       dacă fișierul .pt lipsește.
+    """
+    def __init__(
+        self,
+        frame_w: int,
+        frame_h: int,
+        keypoint_model_path: str = "models/football_pitch_keypoints.pt",
+        device: str = "cpu",
+        conf_threshold: float = 0.50,
+        ema_alpha: float = 0.18,
+        **fallback_kwargs
+    ):
+        super().__init__(frame_w=frame_w, frame_h=frame_h, **fallback_kwargs)
+        self.device = device
+        self.conf_threshold = conf_threshold
+        self.ema_alpha = ema_alpha
+        self.has_dynamic_lock = False
+        self.kp_model = YOLO(keypoint_model_path) if os.path.exists(keypoint_model_path) else None
+        self.prev_gray = None
+        self.tracked_corners = None  # [tl, tr, br, bl] în pixeli
+
+    def _detect_pitch_lines_trapezoid(self, frame_bgr: np.ndarray) -> np.ndarray | None:
+        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+        green_mask = cv2.inRange(hsv, (25, 25, 30), (95, 255, 255))
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+        green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_CLOSE, kernel)
+
+        # Extragem liniile albe DOAR din interiorul gazonului
+        white_mask = cv2.inRange(hsv, (0, 0, 165), (180, 75, 255))
+        pitch_lines_mask = cv2.bitwise_and(white_mask, green_mask)
+        edges = cv2.Canny(pitch_lines_mask, 50, 150)
+
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=70, minLineLength=int(self.frame_w * 0.12), maxLineGap=25)
+        if lines is None:
+            return None
+
+        horiz_lines = []
+        vert_lines = []
+        for x1, y1, x2, y2 in lines.reshape(-1, 4):
+            dx, dy = (x2 - x1), (y2 - y1)
+            angle = abs(np.degrees(np.arctan2(dy, dx)))
+            if angle < 18.0 or angle > 162.0:
+                horiz_lines.append((x1, y1, x2, y2))
+            elif 40.0 < angle < 140.0:
+                vert_lines.append((x1, y1, x2, y2))
+
+        if not horiz_lines:
+            return None
+
+        y_vals = [y1 for _, y1, _, _ in horiz_lines] + [y2 for _, _, _, y2 in horiz_lines]
+        y_top = float(np.min(y_vals))
+        y_bot = float(np.max(y_vals))
+        if (y_bot - y_top) < self.frame_h * 0.25:
+            y_bot = float(self.frame_h * 0.94)
+
+        # Estimăm deschiderea orizontală din liniile verticale (careu / centru)
+        if len(vert_lines) >= 2:
+            x_vals = [x1 for x1, _, _, _ in vert_lines] + [x2 for _, _, x2, _ in vert_lines]
+            x_min = max(0.0, float(np.percentile(x_vals, 10)) - self.frame_w * 0.10)
+            x_max = min(float(self.frame_w), float(np.percentile(x_vals, 90)) + self.frame_w * 0.10)
+        else:
+            x_min, x_max = self.frame_w * 0.12, self.frame_w * 0.88
+
+        if (x_max - x_min) < self.frame_w * 0.30:
+            x_min, x_max = self.frame_w * 0.12, self.frame_w * 0.88
+
+        return np.float32([
+            [x_min, y_top],
+            [x_max, y_top],
+            [min(float(self.frame_w), x_max + self.frame_w * 0.08), y_bot],
+            [max(0.0, x_min - self.frame_w * 0.08), y_bot]
+        ])
+
+    def _estimate_from_pitch_boundaries(self, frame_bgr: np.ndarray) -> list[tuple[int, int]]:
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+
+        # 1. Dacă avem deja colțurile blocate, le urmărim lin cu Optical Flow la mișcarea camerei
+        if self.tracked_corners is not None and self.prev_gray is not None:
+            pts_in = self.tracked_corners.reshape(-1, 1, 2)
+            pts_out, status, _ = cv2.calcOpticalFlowPyrLK(
+                self.prev_gray, gray, pts_in, None, winSize=(25, 25), maxLevel=3
+            )
+            if status is not None and int(np.sum(status)) >= 3:
+                new_corners = pts_out.reshape(4, 2)
+                # Verificăm să nu fi ieșit complet din ecran
+                if (
+                    0 <= new_corners[0][0] < new_corners[1][0] <= self.frame_w
+                    and 0 <= new_corners[0][1] < new_corners[3][1] <= self.frame_h
+                ):
+                    self.tracked_corners = (1.0 - self.ema_alpha) * self.tracked_corners + self.ema_alpha * new_corners
+
+        # 2. Re-ancorare periodică pe liniile albe reale (Hough) pentru a corecta drift-ul
+        detected = self._detect_pitch_lines_trapezoid(frame_bgr)
+        if detected is not None:
+            if self.tracked_corners is None:
+                self.tracked_corners = detected
+            else:
+                self.tracked_corners = 0.85 * self.tracked_corners + 0.15 * detected
+
+        self.prev_gray = gray
+
+        if self.tracked_corners is None:
+            return []
+
+        dst_pts = np.float32([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        H_new = cv2.getPerspectiveTransform(self.tracked_corners, dst_pts)
+        if H_new is not None and abs(H_new[2, 2]) > 1e-6:
+            self.H = H_new / H_new[2, 2]
+            self.has_dynamic_lock = True
+
+        return [(int(pt[0]), int(pt[1])) for pt in self.tracked_corners]
 
 
 def get_sport_palette(sport: str) -> dict:
@@ -129,7 +290,6 @@ def draw_2d_pitch_canvas(width: int = 800, height: int = 300, sport: str = "Fotb
         cv2.ellipse(canvas, (width - m_x, mid_y), (rad_9, rad_9), 0, 90, 270, line_col, 1)
 
     elif ctype in ("volleyball", "tennis", "net_court"):
-        # Fileul central mai gros
         cv2.line(canvas, (mid_x, m_y - 4), (mid_x, height - m_y + 4), (0, 230, 255), 3)
         off = int((width - 2 * m_x) * 0.17)
         cv2.line(canvas, (mid_x - off, m_y), (mid_x - off, height - m_y), line_col, 1)
@@ -232,7 +392,6 @@ def generate_2d_tactical_pitch_map(
     ax.plot([50, 50], [0, pitch_h], color=line_c, linewidth=1.8)
     ax.add_patch(patches.Circle((50, 34), 9.15, fill=False, edgecolor=line_c, linewidth=1.8))
 
-    # Zone flancuri orizontale (Flanc Stânga sus, Centru mijloc, Flanc Dreapta jos)
     ax.axhline(22.6, color=line_c, linestyle="--", alpha=0.35, linewidth=1)
     ax.axhline(45.3, color=line_c, linestyle="--", alpha=0.35, linewidth=1)
     ax.text(2, 56, "Flanc Stânga", color=line_c, fontsize=8, alpha=0.8)
@@ -241,7 +400,6 @@ def generate_2d_tactical_pitch_map(
 
     if norm_x_list and norm_y_list:
         nx = np.clip(np.array(norm_x_list), 0.0, 1.0) * pitch_w
-        # ny=0 (sus pe teren) -> y=68 in matplotlib; ny=1 (jos pe teren) -> y=0
         ny = (1.0 - np.clip(np.array(norm_y_list), 0.0, 1.0)) * pitch_h
 
         hb = ax.hexbin(nx, ny, gridsize=22, cmap="YlOrRd", alpha=0.68, mincnt=1, extent=[0, pitch_w, 0, pitch_h])

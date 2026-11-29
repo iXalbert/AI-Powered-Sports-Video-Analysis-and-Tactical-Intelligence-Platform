@@ -149,8 +149,12 @@ with tab_match:
                 index=0
             )
 
-        st.markdown("**📐 Calibrare Perspectivă Teren 2D (Homografie — % din ecran):**")
-        st.caption("Ajustează dacă camera filmează dintr-un unghi foarte înclinat sau de aproape:")
+        st.markdown("**📐 Calibrare Perspectivă Teren 2D (Homografie):**")
+        auto_homography = st.checkbox(
+            "🤖 Homografie Automată (AI Pitch Keypoints / Detecție Teren — recomandat pentru Fotbal)",
+            value=True
+        )
+        st.caption("Calibrare manuală (% din ecran — folosită ca fallback sau pentru celelalte sporturi):")
         h_c1, h_c2, h_c3, h_c4 = st.columns(4)
         with h_c1:
             tl_x = st.number_input("Stânga-Sus X%", 0, 50, 18)
@@ -170,6 +174,7 @@ with tab_match:
     if can_start and st.button("Pornește Analiza Tactică", type="primary"):
         with st.spinner("Se inițializează sesiunea de analiză..."):
             homography_cfg = {
+                "auto_homography": auto_homography,
                 "tl_x": tl_x, "tl_y": tl_y,
                 "tr_x": tr_x, "tr_y": tr_y,
                 "bl_x": bl_x, "bl_y": bl_y,
@@ -250,9 +255,6 @@ with tab_match:
 
         st.divider()
 
-        # ==========================================
-        # EXPLORER FAZE 10s (5s INAINTE + 5s DUPA) & CAUTARE
-        # ==========================================
         st.subheader("🎬 Explorer Evenimente & Faze (Secvențe de 10s: 5s înainte + 5s după)")
         st.caption("Caută pase, șuturi/aruncări, ocazii pe flancuri sau sari direct la orice secundă din meci.")
 
@@ -325,9 +327,6 @@ with tab_match:
 
         st.divider()
 
-        # ==========================================
-        # STATISTICI ECHIPE & HARTI TACTICE 2D
-        # ==========================================
         top_ctrl1, top_ctrl2 = st.columns([3, 1])
         with top_ctrl2:
             st.write("")
@@ -408,13 +407,13 @@ with tab_match:
 # ==========================================
 with tab_bench:
     st.subheader("🔬 Evaluare Cantitativă & Studiu de Ablație (Modele, Trackere & Hardware)")
-    st.write("Compară arhitecturi diferite (YOLOv8, YOLOv11, YOLOv5u, RT-DETR Transformer) și algoritmi de tracking (ByteTrack vs. BoT-SORT).")
+    st.write("Compară arhitecturi diferite (YOLOv8, YOLOv11, YOLOv5u, RT-DETR Transformer, Football Fine-Tuned) și algoritmi de tracking (ByteTrack vs. BoT-SORT).")
 
     b_col1, b_col2 = st.columns(2)
     with b_col1:
         selected_models = st.multiselect(
             "Modele de Detecție de comparat:",
-            ["yolov8n.pt", "yolov8s.pt", "yolov8m.pt", "yolo11n.pt", "yolo11s.pt", "yolov5su.pt", "rtdetr-l.pt"],
+            ["yolov8n.pt", "yolov8s.pt", "yolov8m.pt", "yolo11n.pt", "yolo11s.pt", "yolov5su.pt", "rtdetr-l.pt", "models/football_yolov8.pt"],
             default=["yolov8n.pt", "yolov8s.pt", "yolo11n.pt", "rtdetr-l.pt"]
         )
     with b_col2:
@@ -493,9 +492,6 @@ with tab_bench:
         render_backend_image(b_out["urls"]["perf_chart"], caption="Comparație FPS și Latență (Modele, Trackere & Hardware)")
         render_backend_image(b_out["urls"]["acc_chart"], caption="Comparație Detecție și Stabilitate Tracking")
 
-    # ==========================================
-    # EVALUARE GROUND TRUTH MANUAL VS SISTEM
-    # ==========================================
     st.divider()
     st.subheader("🎯 Validare Acuratețe Evenimente (Ground Truth Manual vs. Sistem)")
     st.write("Compară fazele detectate automat pe meciul activ cu adnotările tale manuale (Playbook Secțiunea 7).")
