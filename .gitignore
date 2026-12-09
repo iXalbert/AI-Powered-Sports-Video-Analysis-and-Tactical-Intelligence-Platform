@@ -15,3 +15,10 @@ __pycache__/
 .agents/
 .claude/
 benchmarks/
+*.env
+runs_pitch/
+cache/
+football-field-detection-15/
+runs/
+jerseydetection-1/
+runs_jersey/

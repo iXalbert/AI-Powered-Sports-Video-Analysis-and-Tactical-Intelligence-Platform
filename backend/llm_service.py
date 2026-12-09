@@ -1,69 +1,97 @@
 import os
 import json
 from PIL import Image
+from dotenv import load_dotenv
 from google import genai
-from google.genai import types
+
+load_dotenv()
 
 
-def generate_tactical_report(stats: dict, key_frames: list, session_dir: str) -> dict:
-    api_key = os.getenv("GEMINI_API_KEY")
-    report_path = os.path.join(session_dir, "tactical_report.json")
-
+def _build_deterministic_fallback_report(stats: dict) -> dict:
+    """
+    Generează un raport tactic structurat direct din datele matematice extrase,
+    folosit ca fallback dacă GEMINI_API_KEY lipsește sau API-ul nu este disponibil.
+    """
     t0 = stats["teams"]["0"]
     t1 = stats["teams"]["1"]
+    sport = stats.get("sport", "Sport")
 
-    prompt = f"""
-    Ești un analist tactic de fotbal. Compară cele două echipe pe baza datelor deterministe măsurate și a cadrelor cheie atașate.
-    Regulă strictă: Nu inventa cifre sau evenimente care nu apar în datele de mai jos.
+    dom_team = t0 if t0["attacking_share_pct"] >= t1["attacking_share_pct"] else t1
+    def_team = t1 if dom_team is t0 else t0
 
-    ECHIPA 1 ({t0['name']}):
-    - Timp în faza de atac: {t0['attacking_share_pct']}%
-    - Distribuție atac: Stânga {t0['attacking_distribution_pct']['left']}%, Centru {t0['attacking_distribution_pct']['center']}%, Dreapta {t0['attacking_distribution_pct']['right']}%
-    - Top jucători activi: {t0['top_active_players']}
+    dist = dom_team["attacking_distribution_pct"]
+    flank_map = {"left": "flancul stâng", "center": "zona centrală", "right": "flancul drept"}
+    preferred_flank = max(dist, key=dist.get)
 
-    ECHIPA 2 ({t1['name']}):
-    - Timp în faza de atac: {t1['attacking_share_pct']}%
-    - Distribuție atac: Stânga {t1['attacking_distribution_pct']['left']}%, Centru {t1['attacking_distribution_pct']['center']}%, Dreapta {t1['attacking_distribution_pct']['right']}%
-    - Top jucători activi: {t1['top_active_players']}
+    return {
+        "dominant_strategy": (
+            f"În această secvență de {sport}, {dom_team['name']} a controlat inițiativa ofensivă "
+            f"({dom_team['attacking_share_pct']}% timp pe atac vs. {def_team['attacking_share_pct']}%), "
+            f"construind preponderent pe {flank_map[preferred_flank]} ({dist[preferred_flank]}%)."
+        ),
+        "key_observations": [
+            f"Avans mediu în teren: {t0['name']} la {t0['avg_line_height_pct']}% față de {t1['name']} la {t1['avg_line_height_pct']}%.",
+            f"Distribuția atacurilor {t0['name']}: Stânga {t0['attacking_distribution_pct']['left']}% | Centru {t0['attacking_distribution_pct']['center']}% | Dreapta {t0['attacking_distribution_pct']['right']}%.",
+            f"Volum acțiuni estimate: {t0['name']} ({t0.get('estimated_passes', 0)} pase, {t0.get('estimated_shots', 0)} șuturi) vs. {t1['name']} ({t1.get('estimated_passes', 0)} pase, {t1.get('estimated_shots', 0)} șuturi)."
+        ],
+        "tactical_recommendation": (
+            f"Echipa {def_team['name']} trebuie să compacteze blocul defensiv pe {flank_map[preferred_flank]} "
+            f"pentru a bloca progresia {dom_team['name']} și să exploateze tranzițiile rapide pe flancul opus."
+        )
+    }
 
-    Returnează un JSON valid cu această structură:
-    {{
-        "dominant_strategy": "Comparație scurtă între stilul ofensiv al {t0['name']} și {t1['name']}",
-        "key_observations": ["Observație 1 ancorată în cifre", "Observație 2", "Observație 3"],
-        "visual_context_notes": "Ce se observă în cadrele cheie (liniile de apărare/atac)",
-        "tactical_recommendation": "O recomandare concretă"
-    }}
-    """
 
-    if not api_key:
-        fallback = {
-            "dominant_strategy": f"{t0['name']} a controlat {t0['attacking_share_pct']}% din fazele de atac, iar {t1['name']} {t1['attacking_share_pct']}%.",
-            "key_observations": [
-                f"{t0['name']} distribuție atac: Stânga {t0['attacking_distribution_pct']['left']}%, Centru {t0['attacking_distribution_pct']['center']}%, Dreapta {t0['attacking_distribution_pct']['right']}%.",
-                f"{t1['name']} distribuție atac: Stânga {t1['attacking_distribution_pct']['left']}%, Centru {t1['attacking_distribution_pct']['center']}%, Dreapta {t1['attacking_distribution_pct']['right']}%.",
-                f"Au fost detectate {len(stats['timeline_events'])} momente cheie de tranziție/presiune."
-            ],
-            "visual_context_notes": "Cheia GEMINI_API_KEY nu este activă încă; raportul este generat din statisticile CV per echipă.",
-            "tactical_recommendation": f"Valorificarea flancurilor mai puțin aglomerate în tranzițiile rapide."
+def generate_tactical_report(
+    stats: dict,
+    key_frame_paths: list[str] | None = None,
+    sport: str | None = None,
+    *args,
+    **kwargs
+) -> dict:
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not api_key or api_key.startswith("your_"):
+        return _build_deterministic_fallback_report(stats)
+
+    try:
+        client = genai.Client(api_key=api_key)
+
+        compact_stats = {
+            "sport": sport or stats.get("sport"),
+            "video_info": stats.get("video_info"),
+            "teams": stats.get("teams"),
+            "events_count": len(stats.get("timeline_events", [])),
+            "sample_events": stats.get("timeline_events", [])[:12]
         }
-        with open(report_path, "w") as f:
-            json.dump(fallback, f, indent=2)
-        return fallback
 
-    client = genai.Client(api_key=api_key)
-    contents = [prompt]
-    for kf in key_frames[:2]:
-        if os.path.exists(kf["path"]):
-            contents.append(Image.open(kf["path"]))
+        prompt = (
+            "Ești un analist tactic sportiv profesionist. Analizează EXCLUSIV datele matematice de mai jos "
+            "(extrase prin Computer Vision și homografie 2D) și cadrele-cheie atașate, apoi returnează un obiect JSON valid cu exact 3 chei:\n"
+            '- "dominant_strategy": string (2-3 fraze despre cine domină și cum construiește)\n'
+            '- "key_observations": listă de 3 string-uri scurte cu observații tactice concrete bazate pe cifre\n'
+            '- "tactical_recommendation": string (recomandare concretă pentru antrenor)\n\n'
+            f"Date meci:\n{json.dumps(compact_stats, ensure_ascii=False)}"
+        )
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=contents,
-        config=types.GenerateContentConfig(response_mime_type="application/json")
-    )
+        contents = [prompt]
+        if isinstance(key_frame_paths, list):
+            for p in key_frame_paths[:3]:
+                if isinstance(p, str) and os.path.exists(p):
+                    try:
+                        contents.append(Image.open(p))
+                    except Exception:
+                        pass
 
-    report_data = json.loads(response.text)
-    with open(report_path, "w") as f:
-        json.dump(report_data, f, indent=2)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=contents,
+            config={"response_mime_type": "application/json"}
+        )
 
-    return report_data
+        parsed = json.loads(response.text)
+        if all(k in parsed for k in ("dominant_strategy", "key_observations", "tactical_recommendation")):
+            return parsed
+        return _build_deterministic_fallback_report(stats)
+
+    except Exception as e:
+        print(f"⚠️ Gemini API indisponibil ({e}), se folosește raportul tactic determinist.")
+        return _build_deterministic_fallback_report(stats)

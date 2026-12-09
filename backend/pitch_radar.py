@@ -102,9 +102,9 @@ class PitchHomographyMapper:
 class AutoPitchHomographyMapper(PitchHomographyMapper):
     """
     Calculează dinamic matricea de homografie H cadru-cu-cadru folosind:
-    1) Modelul YOLOv8-pose pentru 32 puncte cheie ale terenului + RANSAC + EMA smoothing.
-    2) Fallback hibrid (Detecția liniilor albe ale terenului + Optical Flow pentru mișcarea camerei)
-       dacă fișierul .pt lipsește.
+    1) Modelul YOLOv8-pose pentru 32 puncte cheie ale terenului (prag 0.25) + RANSAC + EMA smoothing.
+    2) Fallback hibrid (Detecția liniilor albe Hough + Optical Flow) care estimează corect
+       jumătatea de teren vizibilă (stânga / centru / dreapta) fără să întindă jucătorii pe tot terenul.
     """
     def __init__(
         self,
@@ -112,8 +112,8 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
         frame_h: int,
         keypoint_model_path: str = "models/football_pitch_keypoints.pt",
         device: str = "cpu",
-        conf_threshold: float = 0.50,
-        ema_alpha: float = 0.18,
+        conf_threshold: float = 0.25,
+        ema_alpha: float = 0.25,
         **fallback_kwargs
     ):
         super().__init__(frame_w=frame_w, frame_h=frame_h, **fallback_kwargs)
@@ -121,101 +121,120 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
         self.conf_threshold = conf_threshold
         self.ema_alpha = ema_alpha
         self.has_dynamic_lock = False
-        self.kp_model = YOLO(keypoint_model_path) if os.path.exists(keypoint_model_path) else None
+        self.kp_model = (
+            YOLO(keypoint_model_path)
+            if (os.path.exists(keypoint_model_path) and os.path.getsize(keypoint_model_path) > 500_000)
+            else None
+        )
         self.prev_gray = None
-        self.tracked_corners = None  # [tl, tr, br, bl] în pixeli
+        self.tracked_corners = None
 
-    def _detect_pitch_lines_trapezoid(self, frame_bgr: np.ndarray) -> np.ndarray | None:
+    def _estimate_half_pitch_from_lines(self, frame_bgr: np.ndarray) -> list[tuple[int, int]]:
+        """
+        Detectează liniile albe ale terenului și estimează ce porțiune din teren este filmată:
+        - Dacă există o linie oblică pronunțată în stânga (careul de 16m), mapează ecranul pe [0.00 .. 0.58]
+        - Dacă există o linie oblică pronunțată în dreapta (careul de 16m), mapează ecranul pe [0.42 .. 1.00]
+        - Altfel mapează zona centrală [0.22 .. 0.78]
+        """
         hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
         green_mask = cv2.inRange(hsv, (25, 25, 30), (95, 255, 255))
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
         green_mask = cv2.morphologyEx(green_mask, cv2.MORPH_CLOSE, kernel)
 
-        # Extragem liniile albe DOAR din interiorul gazonului
         white_mask = cv2.inRange(hsv, (0, 0, 165), (180, 75, 255))
-        pitch_lines_mask = cv2.bitwise_and(white_mask, green_mask)
-        edges = cv2.Canny(pitch_lines_mask, 50, 150)
+        pitch_lines = cv2.bitwise_and(white_mask, green_mask)
+        edges = cv2.Canny(pitch_lines, 50, 150)
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=65, minLineLength=int(self.frame_w * 0.10), maxLineGap=25)
 
-        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=70, minLineLength=int(self.frame_w * 0.12), maxLineGap=25)
-        if lines is None:
-            return None
+        left_diag, right_diag, top_ys, bot_ys = 0, 0, [], []
+        if lines is not None:
+            for x1, y1, x2, y2 in lines.reshape(-1, 4):
+                dx, dy = (x2 - x1), (y2 - y1)
+                angle = abs(np.degrees(np.arctan2(dy, dx)))
+                mid_x = (x1 + x2) / 2.0
+                if angle < 15.0 or angle > 165.0:
+                    if min(y1, y2) < self.frame_h * 0.45:
+                        top_ys.append(min(y1, y2))
+                    else:
+                        bot_ys.append(max(y1, y2))
+                elif 25.0 < angle < 155.0:
+                    if mid_x < self.frame_w * 0.42:
+                        left_diag += 1
+                    elif mid_x > self.frame_w * 0.58:
+                        right_diag += 1
 
-        horiz_lines = []
-        vert_lines = []
-        for x1, y1, x2, y2 in lines.reshape(-1, 4):
-            dx, dy = (x2 - x1), (y2 - y1)
-            angle = abs(np.degrees(np.arctan2(dy, dx)))
-            if angle < 18.0 or angle > 162.0:
-                horiz_lines.append((x1, y1, x2, y2))
-            elif 40.0 < angle < 140.0:
-                vert_lines.append((x1, y1, x2, y2))
-
-        if not horiz_lines:
-            return None
-
-        y_vals = [y1 for _, y1, _, _ in horiz_lines] + [y2 for _, _, _, y2 in horiz_lines]
-        y_top = float(np.min(y_vals))
-        y_bot = float(np.max(y_vals))
+        y_top = float(np.median(top_ys)) if top_ys else self.frame_h * 0.22
+        y_bot = float(np.median(bot_ys)) if bot_ys else self.frame_h * 0.94
         if (y_bot - y_top) < self.frame_h * 0.25:
-            y_bot = float(self.frame_h * 0.94)
+            y_top, y_bot = self.frame_h * 0.22, self.frame_h * 0.94
 
-        # Estimăm deschiderea orizontală din liniile verticale (careu / centru)
-        if len(vert_lines) >= 2:
-            x_vals = [x1 for x1, _, _, _ in vert_lines] + [x2 for _, _, x2, _ in vert_lines]
-            x_min = max(0.0, float(np.percentile(x_vals, 10)) - self.frame_w * 0.10)
-            x_max = min(float(self.frame_w), float(np.percentile(x_vals, 90)) + self.frame_w * 0.10)
+        # Determinăm fereastra reală din teren (nu tot terenul de 105m!)
+        if left_diag > right_diag:
+            x_norm_start, x_norm_end = 0.0, 0.58
+        elif right_diag > left_diag:
+            x_norm_start, x_norm_end = 0.42, 1.0
         else:
-            x_min, x_max = self.frame_w * 0.12, self.frame_w * 0.88
+            x_norm_start, x_norm_end = 0.22, 0.78
 
-        if (x_max - x_min) < self.frame_w * 0.30:
-            x_min, x_max = self.frame_w * 0.12, self.frame_w * 0.88
-
-        return np.float32([
-            [x_min, y_top],
-            [x_max, y_top],
-            [min(float(self.frame_w), x_max + self.frame_w * 0.08), y_bot],
-            [max(0.0, x_min - self.frame_w * 0.08), y_bot]
+        src_pts = np.float32([
+            [self.frame_w * 0.12, y_top],
+            [self.frame_w * 0.88, y_top],
+            [self.frame_w * 0.98, y_bot],
+            [self.frame_w * 0.02, y_bot]
+        ])
+        dst_pts = np.float32([
+            [x_norm_start, 0.0],
+            [x_norm_end, 0.0],
+            [x_norm_end, 1.0],
+            [x_norm_start, 1.0]
         ])
 
-    def _estimate_from_pitch_boundaries(self, frame_bgr: np.ndarray) -> list[tuple[int, int]]:
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-
-        # 1. Dacă avem deja colțurile blocate, le urmărim lin cu Optical Flow la mișcarea camerei
-        if self.tracked_corners is not None and self.prev_gray is not None:
-            pts_in = self.tracked_corners.reshape(-1, 1, 2)
-            pts_out, status, _ = cv2.calcOpticalFlowPyrLK(
-                self.prev_gray, gray, pts_in, None, winSize=(25, 25), maxLevel=3
-            )
-            if status is not None and int(np.sum(status)) >= 3:
-                new_corners = pts_out.reshape(4, 2)
-                # Verificăm să nu fi ieșit complet din ecran
-                if (
-                    0 <= new_corners[0][0] < new_corners[1][0] <= self.frame_w
-                    and 0 <= new_corners[0][1] < new_corners[3][1] <= self.frame_h
-                ):
-                    self.tracked_corners = (1.0 - self.ema_alpha) * self.tracked_corners + self.ema_alpha * new_corners
-
-        # 2. Re-ancorare periodică pe liniile albe reale (Hough) pentru a corecta drift-ul
-        detected = self._detect_pitch_lines_trapezoid(frame_bgr)
-        if detected is not None:
-            if self.tracked_corners is None:
-                self.tracked_corners = detected
-            else:
-                self.tracked_corners = 0.85 * self.tracked_corners + 0.15 * detected
-
-        self.prev_gray = gray
-
-        if self.tracked_corners is None:
-            return []
-
-        dst_pts = np.float32([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
-        H_new = cv2.getPerspectiveTransform(self.tracked_corners, dst_pts)
+        H_new = cv2.getPerspectiveTransform(src_pts, dst_pts)
         if H_new is not None and abs(H_new[2, 2]) > 1e-6:
-            self.H = H_new / H_new[2, 2]
-            self.has_dynamic_lock = True
+            H_new = H_new / H_new[2, 2]
+            if not self.has_dynamic_lock:
+                self.H = H_new
+                self.has_dynamic_lock = True
+            else:
+                self.H = (1.0 - self.ema_alpha) * self.H + self.ema_alpha * H_new
 
-        return [(int(pt[0]), int(pt[1])) for pt in self.tracked_corners]
+        return [(int(pt[0]), int(pt[1])) for pt in src_pts]
 
+    def update_from_frame(self, frame_bgr: np.ndarray) -> list[tuple[int, int]]:
+        if self.kp_model is not None:
+            res = self.kp_model(frame_bgr, imgsz=640, conf=self.conf_threshold, device=self.device, verbose=False)[0]
+            if res.keypoints is not None and res.keypoints.xy is not None and len(res.keypoints.xy) > 0:
+                xy = res.keypoints.xy[0].cpu().numpy()
+                confs = (
+                    res.keypoints.conf[0].cpu().numpy()
+                    if res.keypoints.conf is not None
+                    else np.ones(len(xy), dtype=np.float32)
+                )
+
+                max_kps = min(len(xy), len(SOCCER_PITCH_32_KEYPOINTS_NORM))
+                src_list, dst_list, detected_pixels = [], [], []
+
+                for idx in range(max_kps):
+                    px, py = float(xy[idx][0]), float(xy[idx][1])
+                    if confs[idx] >= self.conf_threshold and px > 2.0 and py > 2.0:
+                        src_list.append([px, py])
+                        dst_list.append(SOCCER_PITCH_32_KEYPOINTS_NORM[idx])
+                        detected_pixels.append((int(px), int(py)))
+
+                if len(src_list) >= 4:
+                    src_pts = np.float32(src_list)
+                    dst_pts = np.float32(dst_list)
+                    H_new, _ = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 8.0)
+                    if H_new is not None and abs(H_new[2, 2]) > 1e-6:
+                        H_new = H_new / H_new[2, 2]
+                        if not self.has_dynamic_lock:
+                            self.H = H_new
+                            self.has_dynamic_lock = True
+                        else:
+                            self.H = (1.0 - self.ema_alpha) * self.H + self.ema_alpha * H_new
+                    return detected_pixels
+
+        return self._estimate_half_pitch_from_lines(frame_bgr)
 
 def get_sport_palette(sport: str) -> dict:
     s = sport.lower()

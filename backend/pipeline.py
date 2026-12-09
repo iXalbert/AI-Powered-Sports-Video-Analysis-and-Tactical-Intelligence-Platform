@@ -1,6 +1,8 @@
 import os
 import cv2
 import json
+import pickle
+import hashlib
 import torch
 import numpy as np
 import supervision as sv
@@ -8,6 +10,7 @@ from ultralytics import YOLO, RTDETR
 from backend.team_classifier import TeamClassifier
 from backend.scoreboard_reader import ScoreboardReader
 from backend.camera_classifier import TacticalCameraFilter
+from backend.jersey_recognizer import JerseyNumberRecognizer
 from backend.pitch_radar import (
     PitchHomographyMapper,
     AutoPitchHomographyMapper,
@@ -32,14 +35,10 @@ def get_sport_event_labels(sport: str) -> dict:
 
 
 def resolve_sport_class_ids(model) -> tuple[list[int], list[int]]:
-    """
-    Detectează automat ID-urile claselor pentru jucători și minge din model.names,
-    suportând atât modele generice COCO, cât și modele fine-tuned pe sport.
-    """
     names = {int(k): str(v).lower().strip() for k, v in model.names.items()}
     player_ids = [
         cid for cid, name in names.items()
-        if name in ("person", "player", "goalkeeper", "players")
+        if name in ("person", "player", "players")
     ]
     ball_ids = [
         cid for cid, name in names.items()
@@ -50,6 +49,66 @@ def resolve_sport_class_ids(model) -> tuple[list[int], list[int]]:
     if not ball_ids:
         ball_ids = [32]
     return player_ids, ball_ids
+
+
+def format_player_badge(track_id: int | None, jersey_num: str | None) -> str | None:
+    """Formatează eticheta jucătorului ca #id(nr_tricou) sau #id."""
+    if track_id is None and not jersey_num:
+        return None
+    if track_id is not None and jersey_num:
+        return f"#{track_id}({jersey_num})"
+    if track_id is not None:
+        return f"#{track_id}"
+    return f"({jersey_num})"
+
+
+def draw_broadcast_player_ellipse(frame: np.ndarray, xyxy, color_bgr: tuple, label_id: str | None = None):
+    """Desenează elipsă tactică la picioarele jucătorului + ecuson #id(nr_tricou)."""
+    x1, y1, x2, y2 = map(int, xyxy)
+    x_center = (x1 + x2) // 2
+    width = max(14, x2 - x1)
+
+    cv2.ellipse(
+        frame,
+        center=(x_center, y2),
+        axes=(int(width * 0.55), int(width * 0.22)),
+        angle=0.0,
+        startAngle=-45,
+        endAngle=235,
+        color=color_bgr,
+        thickness=2,
+        lineType=cv2.LINE_AA
+    )
+
+    if label_id:
+        rect_w = max(32, len(label_id) * 8 + 10)
+        rect_h = 18
+        rx1 = x_center - rect_w // 2
+        ry1 = y2 + 4
+        cv2.rectangle(frame, (rx1, ry1), (rx1 + rect_w, ry1 + rect_h), color_bgr, cv2.FILLED)
+        lum = 0.299 * color_bgr[2] + 0.587 * color_bgr[1] + 0.114 * color_bgr[0]
+        txt_col = (15, 15, 15) if lum > 140 else (255, 255, 255)
+        cv2.putText(
+            frame,
+            label_id,
+            (rx1 + 5, ry1 + 13),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.40,
+            txt_col,
+            1,
+            cv2.LINE_AA
+        )
+
+
+def draw_pointer_triangle(frame: np.ndarray, x_center: int, y_top: int, color_bgr: tuple):
+    """Desenează un indicator triunghiular deasupra mingii sau a jucătorului cu posesie."""
+    pts = np.array([
+        [x_center, max(4, y_top - 4)],
+        [x_center - 8, max(0, y_top - 18)],
+        [x_center + 8, max(0, y_top - 18)]
+    ], dtype=np.int32)
+    cv2.drawContours(frame, [pts], 0, color_bgr, cv2.FILLED)
+    cv2.drawContours(frame, [pts], 0, (0, 0, 0), 1, cv2.LINE_AA)
 
 
 class VideoAnalysisPipeline:
@@ -64,11 +123,19 @@ class VideoAnalysisPipeline:
         self.current_model_name = model_name
         self.model = self._load_detector(model_name)
         self.scoreboard_reader = ScoreboardReader()
+        self.cache_dir = os.path.join("storage", "cache")
+        os.makedirs(self.cache_dir, exist_ok=True)
 
     def _load_detector(self, model_name: str):
         if "rtdetr" in model_name.lower():
             return RTDETR(model_name)
         return YOLO(model_name)
+
+    def _get_cache_path(self, input_path: str, start_frame: int, end_frame: int, stride: int, model_name: str, tracker_name: str) -> str:
+        stat = os.stat(input_path)
+        sig = f"{os.path.basename(input_path)}_{stat.st_size}_{start_frame}_{end_frame}_{stride}_{model_name}_{tracker_name}_v2"
+        digest = hashlib.md5(sig.encode()).hexdigest()[:14]
+        return os.path.join(self.cache_dir, f"tracks_{digest}.pkl")
 
     def _calibrate_teams(
         self,
@@ -80,7 +147,7 @@ class VideoAnalysisPipeline:
         color_hint_1: str = "Auto-detect",
         scoreboard_lab_0: np.ndarray | None = None,
         scoreboard_lab_1: np.ndarray | None = None,
-        max_sample_frames: int = 15 #50
+        max_sample_frames: int = 15
     ) -> TeamClassifier:
         classifier = TeamClassifier(outlier_threshold=72.0)
         cap = cv2.VideoCapture(input_path)
@@ -97,7 +164,7 @@ class VideoAnalysisPipeline:
             if not ret:
                 break
             if (current_frame - start_frame) % step == 0:
-                results = self.model(frame, classes=player_class_ids, device=self.device, verbose=False)[0]
+                results = self.model(frame, classes=player_class_ids, imgsz=640, device=self.device, verbose=False)[0]
                 detections = sv.Detections.from_ultralytics(results)
                 is_tact, _ = cam_filter.classify_frame(frame, detections.xyxy)
                 if is_tact:
@@ -146,9 +213,6 @@ class VideoAnalysisPipeline:
             end_frame = int(min(video_info.total_frames, start_frame + fps * 60 * 15))
 
         total_target_frames = max(1, end_frame - start_frame)
-        ## frame_stride = 2 if total_target_frames > int(fps * 120) else 1
-
-        # Procesăm la ~12-15 FPS tactici (suficient pentru tracking fluid, de 2x-4x mai rapid)
         frame_stride = max(2, int(round(fps / 12.5)))
 
         # 1. Citire automată a tabelei de scor
@@ -223,6 +287,22 @@ class VideoAnalysisPipeline:
                 bottom_left_pct=(hc.get("bl_x", 2.0), hc.get("bl_y", 94.0)),
             )
 
+        jersey_recognizer = JerseyNumberRecognizer(
+            model_path=os.path.join("models", "jersey_number.pt"),
+            device=self.device
+        )
+
+        # Cache de tracking salvat per configurație
+        cache_path = self._get_cache_path(input_path, start_frame, end_frame, frame_stride, model_name, tracker_name)
+        cached_tracks = None
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, "rb") as cf:
+                    cached_tracks = pickle.load(cf)
+            except Exception:
+                cached_tracks = None
+        new_cache_data = {}
+
         output_video_path = os.path.join(session_dir, "annotated_video.mp4")
         metadata_path = os.path.join(session_dir, "tracking_data.json")
 
@@ -233,6 +313,7 @@ class VideoAnalysisPipeline:
 
         tracking_records = []
         track_team_votes = {}
+        clean_id_map = {}  # Reindexează ID-urile mari (ex. 5340) în 1, 2, 3...
         last_positions = {}
         ball_detections_count = 0
         tactical_frames_count = 0
@@ -278,22 +359,30 @@ class VideoAnalysisPipeline:
                 frame_idx += 1
                 continue
 
-            results = self.model.track(
-                frame,
-                persist=True,
-                tracker=tracker_name,
-                classes=target_classes,
-                imgsz=640,
-                conf=0.18,
-                device=self.device,
-                verbose=False
-            )[0]
-            all_dets = sv.Detections.from_ultralytics(results)
+            if cached_tracks is not None and frame_idx in cached_tracks:
+                p_xyxy_arr, p_tids_arr, b_xyxy_arr, b_conf_arr = cached_tracks[frame_idx]
+            else:
+                results = self.model.track(
+                    frame,
+                    persist=True,
+                    tracker=tracker_name,
+                    classes=target_classes,
+                    imgsz=640,
+                    conf=0.18,
+                    device=self.device,
+                    verbose=False
+                )[0]
+                all_dets = sv.Detections.from_ultralytics(results)
+                p_dets = all_dets[np.isin(all_dets.class_id, player_class_ids)]
+                b_dets = all_dets[np.isin(all_dets.class_id, ball_class_ids)]
 
-            player_dets = all_dets[np.isin(all_dets.class_id, player_class_ids)]
-            ball_dets = all_dets[np.isin(all_dets.class_id, ball_class_ids)]
+                p_xyxy_arr = p_dets.xyxy
+                p_tids_arr = p_dets.tracker_id if p_dets.tracker_id is not None else np.array([None] * len(p_xyxy_arr))
+                b_xyxy_arr = b_dets.xyxy
+                b_conf_arr = b_dets.confidence if b_dets.confidence is not None else np.ones(len(b_xyxy_arr))
+                new_cache_data[frame_idx] = (p_xyxy_arr, p_tids_arr, b_xyxy_arr, b_conf_arr)
 
-            is_tactical, cam_reason = cam_filter.classify_frame(frame, player_dets.xyxy)
+            is_tactical, cam_reason = cam_filter.classify_frame(frame, p_xyxy_arr)
             detected_pitch_kps = []
             if is_tactical:
                 tactical_frames_count += 1
@@ -302,10 +391,12 @@ class VideoAnalysisPipeline:
                 ignored_closeup_frames_count += 1
 
             current_ball_pos = None
+            current_ball_bbox = None
             current_ball_norm = None
-            if len(ball_dets) > 0:
-                best_b_idx = int(np.argmax(ball_dets.confidence)) if ball_dets.confidence is not None else 0
-                b_xyxy = ball_dets.xyxy[best_b_idx]
+            if len(b_xyxy_arr) > 0:
+                best_b_idx = int(np.argmax(b_conf_arr))
+                b_xyxy = b_xyxy_arr[best_b_idx]
+                current_ball_bbox = b_xyxy
                 bx = float((b_xyxy[0] + b_xyxy[2]) / 2)
                 by = float((b_xyxy[1] + b_xyxy[3]) / 2)
                 current_ball_pos = (bx, by)
@@ -342,8 +433,22 @@ class VideoAnalysisPipeline:
             for kx, ky in detected_pitch_kps:
                 cv2.circle(annotated, (kx, ky), 4, (0, 255, 120), -1)
 
-            for i, xyxy in enumerate(player_dets.xyxy):
-                tid = int(player_dets.tracker_id[i]) if player_dets.tracker_id is not None else None
+            # Determinăm jucătorul cel mai apropiat de minge (posesie) pentru indicatorul vizual
+            ball_holder_tid = None
+            if is_tactical and current_ball_pos is not None and len(p_xyxy_arr) > 0:
+                min_d = 75.0
+                for idx_p, p_box in enumerate(p_xyxy_arr):
+                    px_f = float((p_box[0] + p_box[2]) / 2)
+                    py_f = float(p_box[3])
+                    d = np.hypot(px_f - current_ball_pos[0], py_f - current_ball_pos[1])
+                    if d < min_d and p_tids_arr[idx_p] is not None:
+                        min_d = d
+                        raw_h_tid = int(p_tids_arr[idx_p])
+                        ball_holder_tid = clean_id_map.setdefault(raw_h_tid, len(clean_id_map) + 1)
+
+            for i, xyxy in enumerate(p_xyxy_arr):
+                raw_tid = int(p_tids_arr[i]) if p_tids_arr[i] is not None else None
+                tid = clean_id_map.setdefault(raw_tid, len(clean_id_map) + 1) if raw_tid is not None else None
                 raw_team, color_bgr = team_classifier.predict(frame, xyxy)
 
                 if tid is not None:
@@ -356,6 +461,9 @@ class VideoAnalysisPipeline:
                         color_bgr = (160, 160, 160)
                 else:
                     stable_team = raw_team
+
+                jersey_num = jersey_recognizer.detect_and_vote(frame, xyxy, tid) if is_tactical else None
+                display_badge = format_player_badge(tid, jersey_num)
 
                 cx = float((xyxy[0] + xyxy[2]) / 2)
                 by = float(xyxy[3])
@@ -376,14 +484,15 @@ class VideoAnalysisPipeline:
                         last_positions[tid] = (nx, ny)
 
                 team_tag = resolved_names[stable_team] if stable_team in (0, 1) else "Ref/GK"
-                label_text = f"#{tid} {team_tag}" if tid is not None else team_tag
 
-                x1, y1, x2, y2 = map(int, xyxy)
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), color_bgr, 2)
-                cv2.putText(annotated, label_text, (x1, max(15, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color_bgr, 2)
+                # Adnotare stil broadcast: elipsă la picioare + ecuson #id(nr_tricou) + triunghi roșu peste posesor
+                draw_broadcast_player_ellipse(annotated, xyxy, color_bgr, label_id=display_badge)
+                if tid is not None and tid == ball_holder_tid:
+                    draw_pointer_triangle(annotated, int(cx), int(xyxy[1]), (0, 0, 255))
 
                 frame_record["players"].append({
                     "track_id": tid,
+                    "jersey_number": jersey_num,
                     "team_id": stable_team,
                     "team_name": team_tag,
                     "bbox": [round(float(c), 2) for c in xyxy],
@@ -393,8 +502,8 @@ class VideoAnalysisPipeline:
 
             if current_ball_pos is not None:
                 bx_i, by_i = int(current_ball_pos[0]), int(current_ball_pos[1])
-                cv2.circle(annotated, (bx_i, by_i), 10, (0, 230, 255), 2)
-                cv2.putText(annotated, "BALL", (bx_i + 10, by_i - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 230, 255), 2)
+                top_y_b = int(current_ball_bbox[1]) if current_ball_bbox is not None else (by_i - 8)
+                draw_pointer_triangle(annotated, bx_i, top_y_b, (0, 235, 80))
 
             if is_tactical:
                 att_id = None
@@ -534,6 +643,13 @@ class VideoAnalysisPipeline:
         cap.release()
         out.release()
 
+        if cached_tracks is None and new_cache_data:
+            try:
+                with open(cache_path, "wb") as cf:
+                    pickle.dump(new_cache_data, cf)
+            except Exception:
+                pass
+
         total_phase_frames = (team_metrics[0]["attacking_frames"] + team_metrics[1]["attacking_frames"]) or 1
         teams_summary = {}
 
@@ -589,10 +705,6 @@ class VideoAnalysisPipeline:
 
 
 def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
-    """
-    Inversează Echipa 0 cu Echipa 1 în tracking_data.json și re-randează instant
-    annotated_video.mp4 + radarul 2D fără a rula din nou detecția YOLO.
-    """
     metadata_path = os.path.join(session_dir, "tracking_data.json")
     output_video_path = os.path.join(session_dir, "annotated_video.mp4")
 
@@ -673,16 +785,13 @@ def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
             else:
                 color_bgr = (160, 160, 160)
 
-            x1, y1, x2, y2 = map(int, p["bbox"])
-            lbl = f"#{p['track_id']} {p['team_name']}" if p.get("track_id") is not None else p["team_name"]
-            cv2.rectangle(annotated, (x1, y1), (x2, y2), color_bgr, 2)
-            cv2.putText(annotated, lbl, (x1, max(15, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color_bgr, 2)
+            lbl_badge = format_player_badge(p.get("track_id"), p.get("jersey_number"))
+            draw_broadcast_player_ellipse(annotated, p["bbox"], color_bgr, label_id=lbl_badge)
 
         b_pos = rec.get("ball_position")
         b_norm = tuple(rec["ball_norm"]) if rec.get("ball_norm") else None
         if b_pos:
-            cv2.circle(annotated, (int(b_pos[0]), int(b_pos[1])), 10, (0, 230, 255), 2)
-            cv2.putText(annotated, "BALL", (int(b_pos[0]) + 10, int(b_pos[1]) - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 230, 255), 2)
+            draw_pointer_triangle(annotated, int(b_pos[0]), int(b_pos[1]) - 6, (0, 235, 80))
 
         if is_tactical:
             frozen_players = rec["players"]
