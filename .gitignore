@@ -21,4 +21,4 @@ cache/
 football-field-detection-15/
 runs/
 jerseydetection-1/
-runs_jersey/
+runs_jersey/*.mp4
