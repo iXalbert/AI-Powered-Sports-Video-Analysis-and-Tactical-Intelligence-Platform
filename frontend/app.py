@@ -8,7 +8,8 @@ import requests
 import pandas as pd
 import streamlit as st
 
-API_URL = "http://127.0.0.1:8000"
+import os
+API_URL = os.getenv("TACTICAL_API_URL", "http://127.0.0.1:8000")
 
 SPORTS_LIST = [
     "Fotbal (Football)",
@@ -71,12 +72,15 @@ st.markdown(
 def render_backend_video(relative_url: str):
     if not relative_url:
         return
+    full_url = f"{API_URL}{relative_url}"
     try:
-        r = requests.get(f"{API_URL}{relative_url}")
-        if r.status_code == 200:
+        r = requests.get(full_url, timeout=30)
+        if r.status_code == 200 and len(r.content) > 1000:
             st.video(r.content)
+        else:
+            st.warning(f"Nu s-a putut descărca video-ul prin tunel (status {r.status_code}). Încearcă un clip mai scurt (Durată analizată = 30–60s) sau descarcă-l direct: {full_url}")
     except Exception as e:
-        st.error(f"Nu s-a putut încărca videoclipul: {e}")
+        st.warning(f"Videoclipul este prea mare pentru tunelul Cloudflare ({e}). Setează 'Durată analizată = 45' secunde sau descarcă-l direct: {full_url}")
 
 
 def render_backend_image(relative_url: str, caption: str = None):

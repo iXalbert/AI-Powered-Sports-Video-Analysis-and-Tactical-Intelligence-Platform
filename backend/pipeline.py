@@ -1,8 +1,10 @@
 import os
+import gc
 import cv2
 import json
 import pickle
 import hashlib
+import subprocess
 import torch
 import numpy as np
 import supervision as sv
@@ -18,6 +20,47 @@ from backend.pitch_radar import (
     draw_2d_pitch_canvas,
     render_live_radar_frame
 )
+
+
+class FFmpegVideoWriter:
+    """Scrie cadrele direct în H.264 prin FFmpeg stdin (funcționează 100% pe Linux/Colab și macOS)."""
+    def __init__(self, output_path: str, fps: float, width: int, height: int):
+        self.even_w = width if width % 2 == 0 else width + 1
+        self.even_h = height if height % 2 == 0 else height + 1
+        cmd = [
+            "ffmpeg", "-y",
+            "-f", "rawvideo",
+            "-vcodec", "rawvideo",
+            "-s", f"{self.even_w}x{self.even_h}",
+            "-pix_fmt", "bgr24",
+            "-r", str(round(fps, 3)),
+            "-i", "-",
+            "-an",
+            "-c:v", "libx264",
+            "-crf", "25",
+            "-preset", "veryfast",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            output_path
+        ]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    def write(self, frame: np.ndarray):
+        if self.proc and self.proc.stdin:
+            if frame.shape[1] != self.even_w or frame.shape[0] != self.even_h:
+                frame = cv2.resize(frame, (self.even_w, self.even_h))
+            try:
+                self.proc.stdin.write(frame.tobytes())
+            except BrokenPipeError:
+                pass
+
+    def release(self):
+        if self.proc:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            self.proc.wait()
+            if self.proc.returncode != 0 and self.proc.stderr:
+                print("[FFmpeg Error]:", self.proc.stderr.read().decode("utf-8", errors="ignore")[:300])
 
 
 def get_sport_event_labels(sport: str) -> dict:
@@ -114,6 +157,9 @@ def draw_pointer_triangle(frame: np.ndarray, x_center: int, y_top: int, color_bg
 
 class VideoAnalysisPipeline:
     def __init__(self, model_name: str = "yolov8n.pt"):
+        if model_name.startswith("models/") and not os.path.exists(model_name):
+            model_name = "yolov8n.pt"
+
         if torch.backends.mps.is_available():
             self.device = "mps"
         elif torch.cuda.is_available():
@@ -188,7 +234,7 @@ class VideoAnalysisPipeline:
         self,
         input_path: str,
         session_dir: str,
-        team_names: tuple[str, str] = ("Auto (Tabela Scor)", "Auto (Tabela Scor)"),
+        team_names: tuple[str, str] = ("Team A", "Team B"),
         color_hints: tuple[str, str] = ("Auto-detect", "Auto-detect"),
         sport: str = "Fotbal (Football)",
         homography_corners: dict | None = None,
@@ -196,8 +242,13 @@ class VideoAnalysisPipeline:
         duration_sec: float | None = None,
         model_name: str = "yolov8n.pt",
         tracker_name: str = "bytetrack.yaml",
-        progress_callback=None,
+        progress_callback=None
     ) -> dict:
+
+        if model_name.startswith("models/") and not os.path.exists(model_name):
+            print(f"[WARN] Modelul custom {model_name} nu a fost găsit; se folosește fallback yolov8n.pt.")
+            model_name = "yolov8n.pt"
+
         if model_name != self.current_model_name:
             self.model = self._load_detector(model_name)
             self.current_model_name = model_name
@@ -256,6 +307,7 @@ class VideoAnalysisPipeline:
             start_frame,
             end_frame,
             cam_filter=cam_filter,
+            sport=sport,
             color_hint_0=c0_hint,
             color_hint_1=c1_hint,
             scoreboard_lab_0=sb_lab0,
@@ -313,6 +365,7 @@ class VideoAnalysisPipeline:
                 cached_tracks = None
         new_cache_data = {}
 
+        raw_video_path = os.path.join(session_dir, "raw_annotated.mp4")
         output_video_path = os.path.join(session_dir, "annotated_video.mp4")
         metadata_path = os.path.join(session_dir, "tracking_data.json")
 
@@ -323,7 +376,7 @@ class VideoAnalysisPipeline:
 
         tracking_records = []
         track_team_votes = {}
-        clean_id_map = {}  # Reindexează ID-urile mari (ex. 5340) în 1, 2, 3...
+        clean_id_map = {}
         last_positions = {}
         ball_detections_count = 0
         tactical_frames_count = 0
@@ -350,9 +403,9 @@ class VideoAnalysisPipeline:
 
         cap = cv2.VideoCapture(input_path)
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-        fourcc = cv2.VideoWriter_fourcc(*'avc1')
         out_fps = fps / frame_stride
-        out = cv2.VideoWriter(output_video_path, fourcc, out_fps, (video_info.width, combined_h))
+        out = FFmpegVideoWriter(output_video_path, out_fps, video_info.width, combined_h)
+        out_w, out_h = out.even_w, out.even_h
 
         player_class_ids, ball_class_ids = resolve_sport_class_ids(self.model)
         target_classes = player_class_ids + ball_class_ids
@@ -396,7 +449,7 @@ class VideoAnalysisPipeline:
             detected_pitch_kps = []
             if is_tactical:
                 tactical_frames_count += 1
-                detected_pitch_kps = mapper.update_from_frame(frame)
+                detected_pitch_kps = mapper.update_from_frame(frame, frame_idx=frame_idx, player_boxes=p_xyxy_arr)
             else:
                 ignored_closeup_frames_count += 1
 
@@ -443,7 +496,6 @@ class VideoAnalysisPipeline:
             for kx, ky in detected_pitch_kps:
                 cv2.circle(annotated, (kx, ky), 4, (0, 255, 120), -1)
 
-            # Determinăm jucătorul cel mai apropiat de minge (posesie) pentru indicatorul vizual
             ball_holder_tid = None
             if is_tactical and current_ball_pos is not None and len(p_xyxy_arr) > 0:
                 min_d = 75.0
@@ -495,7 +547,6 @@ class VideoAnalysisPipeline:
 
                 team_tag = resolved_names[stable_team] if stable_team in (0, 1) else "Ref/GK"
 
-                # Adnotare stil broadcast: elipsă la picioare + ecuson #id(nr_tricou) + triunghi roșu peste posesor
                 draw_broadcast_player_ellipse(annotated, xyxy, color_bgr, label_id=display_badge)
                 if tid is not None and tid == ball_holder_tid:
                     draw_pointer_triangle(annotated, int(cx), int(xyxy[1]), (0, 0, 255))
@@ -642,6 +693,8 @@ class VideoAnalysisPipeline:
                 pause_reason=cam_reason
             )
             combined_frame = np.vstack((annotated, radar_frame))
+            if combined_frame.shape[1] != out_w or combined_frame.shape[0] != out_h:
+                combined_frame = cv2.resize(combined_frame, (out_w, out_h))
             out.write(combined_frame)
 
             tracking_records.append(frame_record)
@@ -711,11 +764,18 @@ class VideoAnalysisPipeline:
         with open(metadata_path, "w") as f:
             json.dump(summary_stats, f, indent=2)
 
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+
         return summary_stats
 
 
 def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
     metadata_path = os.path.join(session_dir, "tracking_data.json")
+    raw_video_path = os.path.join(session_dir, "raw_swapped.mp4")
     output_video_path = os.path.join(session_dir, "annotated_video.mp4")
 
     with open(metadata_path, "r") as f:
@@ -759,9 +819,9 @@ def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
     combined_h = v_info["height"] + radar_h
 
     cap = cv2.VideoCapture(input_path)
-    fourcc = cv2.VideoWriter_fourcc(*'avc1')
     out_fps = fps / frame_stride
-    out = cv2.VideoWriter(output_video_path, fourcc, out_fps, (v_info["width"], combined_h))
+    out = FFmpegVideoWriter(output_video_path, out_fps, v_info["width"], combined_h)
+    out_w, out_h = out.even_w, out.even_h
 
     frozen_players = []
     frozen_ball = None
@@ -825,7 +885,10 @@ def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
             is_tactical=is_tactical,
             pause_reason=cam_reason
         )
-        out.write(np.vstack((annotated, radar_frame)))
+        combined = np.vstack((annotated, radar_frame))
+        if combined.shape[1] != out_w or combined.shape[0] != out_h:
+            combined = cv2.resize(combined, (out_w, out_h))
+        out.write(combined)
 
     cap.release()
     out.release()
@@ -833,9 +896,10 @@ def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
     with open(metadata_path, "w") as f:
         json.dump(stats, f, indent=2)
 
-    import gc
     gc.collect()
-    if torch.backends.mps.is_available():
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         torch.mps.empty_cache()
 
     return stats
