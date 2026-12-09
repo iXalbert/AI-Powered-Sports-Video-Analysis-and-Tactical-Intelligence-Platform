@@ -2,7 +2,10 @@ import os
 import uuid
 import json
 import shutil
+import base64
+import hashlib
 from typing import Optional
+import cv2
 from fastapi import FastAPI, UploadFile, File, Form, BackgroundTasks, HTTPException
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
@@ -48,7 +51,13 @@ def run_analysis_job(
     try:
         if youtube_url:
             jobs_status[session_id] = {"status": "downloading_youtube", "progress": 3}
-            video_title = download_youtube_video(youtube_url, input_path)
+            url_hash = hashlib.md5(youtube_url.encode("utf-8")).hexdigest()[:12]
+            cached_yt = os.path.join(STORAGE_DIR, "preview_cache", f"yt_{url_hash}.mp4")
+            if os.path.exists(cached_yt) and os.path.getsize(cached_yt) > 50_000:
+                shutil.copy2(cached_yt, input_path)
+                video_title = f"YouTube Clip ({url_hash[:6]})"
+            else:
+                video_title = download_youtube_video(youtube_url, input_path)
 
         jobs_status[session_id] = {"status": "processing", "progress": 8}
 
@@ -146,6 +155,61 @@ def execute_benchmark_task(
         }
     except Exception as e:
         benchmark_jobs[bench_id] = {"status": "failed", "error": str(e)}
+
+
+@app.post("/api/preview_frame")
+async def get_preview_frame(
+    sec: float = Form(0.0),
+    youtube_url: str = Form(""),
+    file: Optional[UploadFile] = File(None)
+):
+    """
+    Extrage un singur cadru JPG la secunda `sec` dintr-un fișier MP4 încărcat sau dintr-un link YouTube,
+    pentru calibrarea interactivă în 4 puncte.
+    """
+    temp_dir = os.path.join(STORAGE_DIR, "preview_cache")
+    os.makedirs(temp_dir, exist_ok=True)
+    video_path = None
+
+    try:
+        if file is not None and file.filename:
+            safe_name = f"up_{os.path.basename(file.filename)}"
+            video_path = os.path.join(temp_dir, safe_name)
+            if not os.path.exists(video_path) or os.path.getsize(video_path) == 0:
+                with open(video_path, "wb") as f:
+                    shutil.copyfileobj(file.file, f)
+        elif youtube_url and youtube_url.strip():
+            clean_url = youtube_url.strip()
+            url_hash = hashlib.md5(clean_url.encode("utf-8")).hexdigest()[:12]
+            video_path = os.path.join(temp_dir, f"yt_{url_hash}.mp4")
+            if not os.path.exists(video_path) or os.path.getsize(video_path) < 50_000:
+                download_youtube_video(clean_url, video_path)
+    except Exception as e:
+        return {"error": f"Eroare la descărcarea videoclipului: {e}"}
+
+    if not video_path or not os.path.exists(video_path):
+        return {"error": "Nu s-a putut accesa videoclipul. Încarcă un fișier MP4 sau introdu un link YouTube valid."}
+
+    cap = cv2.VideoCapture(video_path)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    duration = round(total_f / fps, 1) if total_f > 0 else 60.0
+    target_f = min(max(0, int(sec * fps)), max(0, total_f - 1))
+    cap.set(cv2.CAP_PROP_POS_FRAMES, target_f)
+    ret, frame = cap.read()
+    cap.release()
+
+    if not ret or frame is None:
+        return {"error": f"Nu s-a putut citi cadrul la secunda {sec}s (durata clipului este ~{duration}s)."}
+
+    _, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    b64 = base64.b64encode(buf).decode("utf-8")
+    return {
+        "image_b64": b64,
+        "duration_sec": duration,
+        "width": frame.shape[1],
+        "height": frame.shape[0]
+    }
 
 
 @app.post("/api/analyze")

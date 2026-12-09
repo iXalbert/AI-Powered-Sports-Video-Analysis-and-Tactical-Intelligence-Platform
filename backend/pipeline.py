@@ -14,6 +14,7 @@ from backend.jersey_recognizer import JerseyNumberRecognizer
 from backend.pitch_radar import (
     PitchHomographyMapper,
     AutoPitchHomographyMapper,
+    InteractiveOpticalFlowMapper,
     draw_2d_pitch_canvas,
     render_live_radar_frame
 )
@@ -38,7 +39,7 @@ def resolve_sport_class_ids(model) -> tuple[list[int], list[int]]:
     names = {int(k): str(v).lower().strip() for k, v in model.names.items()}
     player_ids = [
         cid for cid, name in names.items()
-        if name in ("person", "player", "players")
+        if name in ("person", "player", "goalkeeper", "players")
     ]
     ball_ids = [
         cid for cid, name in names.items()
@@ -138,18 +139,19 @@ class VideoAnalysisPipeline:
         return os.path.join(self.cache_dir, f"tracks_{digest}.pkl")
 
     def _calibrate_teams(
-        self,
-        input_path: str,
-        start_frame: int,
-        end_frame: int,
-        cam_filter: TacticalCameraFilter,
-        color_hint_0: str = "Auto-detect",
-        color_hint_1: str = "Auto-detect",
-        scoreboard_lab_0: np.ndarray | None = None,
-        scoreboard_lab_1: np.ndarray | None = None,
-        max_sample_frames: int = 15
+            self,
+            input_path: str,
+            start_frame: int,
+            end_frame: int,
+            cam_filter: TacticalCameraFilter,
+            sport: str = "Fotbal (Football)",
+            color_hint_0: str = "Auto-detect",
+            color_hint_1: str = "Auto-detect",
+            scoreboard_lab_0: np.ndarray | None = None,
+            scoreboard_lab_1: np.ndarray | None = None,
+            max_sample_frames: int = 15
     ) -> TeamClassifier:
-        classifier = TeamClassifier(outlier_threshold=72.0)
+        classifier = TeamClassifier(outlier_threshold=72.0, sport=sport)
         cap = cv2.VideoCapture(input_path)
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
 
@@ -194,7 +196,7 @@ class VideoAnalysisPipeline:
         duration_sec: float | None = None,
         model_name: str = "yolov8n.pt",
         tracker_name: str = "bytetrack.yaml",
-        progress_callback=None
+        progress_callback=None,
     ) -> dict:
         if model_name != self.current_model_name:
             self.model = self._load_detector(model_name)
@@ -213,7 +215,7 @@ class VideoAnalysisPipeline:
             end_frame = int(min(video_info.total_frames, start_frame + fps * 60 * 15))
 
         total_target_frames = max(1, end_frame - start_frame)
-        frame_stride = max(2, int(round(fps / 12.5)))
+        frame_stride = max(2, int(round(fps / 10.0)))
 
         # 1. Citire automată a tabelei de scor
         sb_info = self.scoreboard_reader.detect_from_video(input_path, start_frame, end_frame)
@@ -266,10 +268,11 @@ class VideoAnalysisPipeline:
         use_auto_h = hc.get("auto_homography", True)
         kp_model_path = os.path.join("models", "football_pitch_keypoints.pt")
 
-        if use_auto_h and "fotbal" in sport.lower():
+        if use_auto_h:
             mapper = AutoPitchHomographyMapper(
                 frame_w=video_info.width,
                 frame_h=video_info.height,
+                sport=sport,
                 keypoint_model_path=kp_model_path,
                 device=self.device,
                 top_left_pct=(hc.get("tl_x", 18.0), hc.get("tl_y", 22.0)),
@@ -278,14 +281,21 @@ class VideoAnalysisPipeline:
                 bottom_left_pct=(hc.get("bl_x", 2.0), hc.get("bl_y", 94.0)),
             )
         else:
-            mapper = PitchHomographyMapper(
+            calib_sec = float(hc.get("calib_sec", start_sec))
+            calib_frame_idx = int(max(0, calib_sec * fps))
+            mapper = InteractiveOpticalFlowMapper(
                 frame_w=video_info.width,
                 frame_h=video_info.height,
                 top_left_pct=(hc.get("tl_x", 18.0), hc.get("tl_y", 22.0)),
                 top_right_pct=(hc.get("tr_x", 82.0), hc.get("tr_y", 22.0)),
                 bottom_right_pct=(hc.get("br_x", 98.0), hc.get("br_y", 94.0)),
                 bottom_left_pct=(hc.get("bl_x", 2.0), hc.get("bl_y", 94.0)),
+                dst_x_range=(float(hc.get("dst_x0", 0.0)), float(hc.get("dst_x1", 1.0))),
+                dst_y_range=(float(hc.get("dst_y0", 0.0)), float(hc.get("dst_y1", 1.0))),
+                track_camera_motion=bool(hc.get("track_camera_motion", True)),
+                calib_frame_idx=calib_frame_idx,
             )
+            mapper.precompute_bidirectional(input_path, start_frame, end_frame, frame_stride)
 
         jersey_recognizer = JerseyNumberRecognizer(
             model_path=os.path.join("models", "jersey_number.pt"),
@@ -367,8 +377,8 @@ class VideoAnalysisPipeline:
                     persist=True,
                     tracker=tracker_name,
                     classes=target_classes,
-                    imgsz=640,
-                    conf=0.18,
+                    imgsz=1280,
+                    conf=0.12,
                     device=self.device,
                     verbose=False
                 )[0]
@@ -822,5 +832,10 @@ def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
 
     with open(metadata_path, "w") as f:
         json.dump(stats, f, indent=2)
+
+    import gc
+    gc.collect()
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
 
     return stats

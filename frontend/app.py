@@ -1,5 +1,9 @@
+import os
 import json
 import time
+import tempfile
+import cv2
+import numpy as np
 import requests
 import pandas as pd
 import streamlit as st
@@ -18,6 +22,16 @@ SPORTS_LIST = [
 ]
 
 COLOR_OPTIONS = ["Auto-detect", "Alb", "Negru", "Roșu", "Albastru", "Galben", "Verde", "Portocaliu", "Mov"]
+
+PITCH_REGION_PRESETS = {
+    "Tot terenul (X: 0% → 100%, Y: 0% → 100%) — Baschet / Handbal / Tenis / Volei / Hochei": (0.0, 1.0, 0.0, 1.0),
+    "Careul de 16m Stânga FIFA (X: 0% → 15.7%, Y: 20.3% → 79.6%) — extrapolează TOT terenul!": (0.0, 0.1571, 0.2035, 0.7965),
+    "Careul de 16m Dreapta FIFA (X: 84.3% → 100%, Y: 20.3% → 79.6%) — extrapolează TOT terenul!": (0.8429, 1.0, 0.2035, 0.7965),
+    "Jumătatea Stângă a Terenului (X: 0% → 50%, Y: 0% → 100%) — Fotbal / Rugby": (0.0, 0.50, 0.0, 1.0),
+    "Jumătatea Dreaptă a Terenului (X: 50% → 100%, Y: 0% → 100%) — Fotbal / Rugby": (0.50, 1.0, 0.0, 1.0),
+    "Căciula / Paint Stânga FIBA (X: 0% → 20.7%, Y: 33.7% → 66.3%) — Baschet": (0.0, 0.207, 0.337, 0.663),
+    "Căciula / Paint Dreapta FIBA (X: 79.3% → 100%, Y: 33.7% → 66.3%) — Baschet": (0.793, 1.0, 0.337, 0.663),
+}
 
 st.set_page_config(
     page_title="Tactical AI",
@@ -76,6 +90,50 @@ def render_backend_image(relative_url: str, caption: str = None):
         st.error(f"Nu s-a putut încărca imaginea: {e}")
 
 
+def extract_preview_frame_from_bytes(video_bytes: bytes, sec: float = 0.0) -> np.ndarray | None:
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
+        tmp.write(video_bytes)
+        tmp_path = tmp.name
+    try:
+        cap = cv2.VideoCapture(tmp_path)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(sec * fps))
+        ret, frame = cap.read()
+        cap.release()
+        if ret:
+            return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    return None
+
+
+def draw_4point_calibration_overlay(img_rgb: np.ndarray, tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y) -> np.ndarray:
+    canvas = img_rgb.copy()
+    h, w, _ = canvas.shape
+    pts = [
+        (int(w * tl_x / 100.0), int(h * tl_y / 100.0), "1: Stanga-Sus"),
+        (int(w * tr_x / 100.0), int(h * tr_y / 100.0), "2: Dreapta-Sus"),
+        (int(w * br_x / 100.0), int(h * br_y / 100.0), "3: Dreapta-Jos"),
+        (int(w * bl_x / 100.0), int(h * bl_y / 100.0), "4: Stanga-Jos"),
+    ]
+    poly = np.array([[p[0], p[1]] for p in pts], dtype=np.int32)
+    overlay = canvas.copy()
+    cv2.fillPoly(overlay, [poly], (0, 230, 120))
+    canvas = cv2.addWeighted(overlay, 0.22, canvas, 0.78, 0)
+    cv2.polylines(canvas, [poly], isClosed=True, color=(0, 255, 100), thickness=3)
+
+    for px, py, lbl in pts:
+        cv2.circle(canvas, (px, py), 9, (255, 50, 50), -1)
+        cv2.circle(canvas, (px, py), 10, (255, 255, 255), 2)
+        tx = min(max(10, px - 45), w - 160)
+        ty = max(25, py - 14)
+        cv2.rectangle(canvas, (tx - 4, ty - 16), (tx + 145, ty + 5), (20, 20, 20), -1)
+        cv2.putText(canvas, lbl, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
+
+    return canvas
+
+
 st.title("🏆 AI Sports Video Analysis & Tactical Intelligence")
 
 with st.sidebar:
@@ -128,7 +186,7 @@ with tab_match:
     else:
         youtube_url = st.text_input("Lipește link-ul YouTube al meciului/rezumatului:", placeholder="https://www.youtube.com/watch?v=...")
 
-    with st.expander("⚙️ Opțiuni avansate: Interval timp, Model AI & Calibrare Homografică 2D", expanded=False):
+    with st.expander("⚙️ Opțiuni avansate: Interval timp, Model AI & Calibrare Radar 2D", expanded=True):
         t_col1, t_col2 = st.columns(2)
         with t_col1:
             start_sec = st.number_input("Secunda de start", min_value=0, value=0, step=5)
@@ -140,7 +198,7 @@ with tab_match:
             selected_match_model = st.selectbox(
                 "Model Detecție:",
                 ["yolov8n.pt", "yolov8s.pt", "yolov8m.pt", "yolo11n.pt", "yolo11s.pt", "yolov5su.pt", "rtdetr-l.pt", "models/football_yolov8.pt"],
-                index=0
+                index=7
             )
         with m_col2:
             selected_match_tracker = st.selectbox(
@@ -149,26 +207,97 @@ with tab_match:
                 index=0
             )
 
-        st.markdown("**📐 Calibrare Perspectivă Teren 2D (Homografie):**")
-        auto_homography = st.checkbox(
-            "🤖 Homografie Automată (AI Pitch Keypoints / Detecție Teren — recomandat pentru Fotbal)",
-            value=True
+        st.markdown("**📐 Mod Calibrare Radar 2D (Homografie):**")
+        calib_mode = st.radio(
+            "Alege modul de calibrare a terenului:",
+            [
+                "🤖 Automată (AI Pitch Keypoints / Detecție Linii Teren)",
+                "🎯 Calibrare Exactă în 4 Puncte + Optical Flow (100% Precizie Multi-Sport)"
+            ],
+            horizontal=True
         )
-        st.caption("Calibrare manuală (% din ecran — folosită ca fallback sau pentru celelalte sporturi):")
-        h_c1, h_c2, h_c3, h_c4 = st.columns(4)
-        with h_c1:
-            tl_x = st.number_input("Stânga-Sus X%", 0, 50, 18)
-            tl_y = st.number_input("Stânga-Sus Y%", 0, 60, 22)
-        with h_c2:
-            tr_x = st.number_input("Dreapta-Sus X%", 50, 100, 82)
-            tr_y = st.number_input("Dreapta-Sus Y%", 0, 60, 22)
-        with h_c3:
-            bl_x = st.number_input("Stânga-Jos X%", 0, 40, 2)
-            bl_y = st.number_input("Stânga-Jos Y%", 50, 100, 94)
-        with h_c4:
-            br_x = st.number_input("Dreapta-Jos X%", 60, 100, 98)
-            br_y = st.number_input("Dreapta-Jos Y%", 50, 100, 94)
+        auto_homography = calib_mode.startswith("🤖")
 
+        # Valori implicite pentru cele 4 colțuri
+        tl_x, tl_y = 18.0, 22.0
+        tr_x, tr_y = 82.0, 22.0
+        bl_x, bl_y = 2.0, 94.0
+        br_x, br_y = 98.0, 94.0
+        dst_x0, dst_x1, dst_y0, dst_y1 = 0.0, 1.0, 0.0, 1.0
+        track_camera_motion = True
+
+        calib_sec = float(start_sec)
+        if not auto_homography:
+            default_preset_idx = 0 if "fotbal" not in selected_sport.lower() else 1
+            region_label = st.selectbox(
+                "🗺️ Ce reper exact reprezintă cele 4 puncte selectate pe teren?",
+                list(PITCH_REGION_PRESETS.keys()),
+                index=default_preset_idx
+            )
+            dst_x0, dst_x1, dst_y0, dst_y1 = PITCH_REGION_PRESETS[region_label]
+
+            c_sec_col, c_btn_col = st.columns([3, 1])
+            with c_sec_col:
+                calib_sec = st.number_input(
+                    "⏱️ Secunda cadrului de calibrare (alege un moment în care se vede clar terenul, independent de secunda de start a analizei):",
+                    min_value=0.0,
+                    value=float(start_sec),
+                    step=1.0
+                )
+            with c_btn_col:
+                st.write("")
+                load_frame_clicked = st.button("🖼️ Încarcă Cadrul (MP4 / YouTube)", use_container_width=True)
+
+            if load_frame_clicked or (
+                    uploaded_file is not None and st.session_state.get("last_calib_sec") != calib_sec):
+                with st.spinner("Se extrage cadrul din video (MP4 / YouTube)..."):
+                    if uploaded_file is not None:
+                        files_prev = {"file": (uploaded_file.name, uploaded_file.getvalue(), "video/mp4")}
+                        r_prev = requests.post(f"{API_URL}/api/preview_frame", files=files_prev,
+                                               data={"sec": str(calib_sec)})
+                    elif youtube_url.strip():
+                        r_prev = requests.post(f"{API_URL}/api/preview_frame",
+                                               data={"sec": str(calib_sec), "youtube_url": youtube_url.strip()})
+                    else:
+                        r_prev = None
+
+                    if r_prev is not None and r_prev.status_code == 200 and "image_b64" in r_prev.json():
+                        import base64
+
+                        raw_jpg = base64.b64decode(r_prev.json()["image_b64"])
+                        arr = np.frombuffer(raw_jpg, dtype=np.uint8)
+                        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                        st.session_state["calib_preview_rgb"] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                        st.session_state["last_calib_sec"] = calib_sec
+                    elif r_prev is not None:
+                        st.warning(r_prev.json().get("error", "Nu s-a putut extrage cadrul."))
+
+            track_camera_motion = st.checkbox(
+                "🎥 Urmărește automat mișcarea camerei TV înainte și înapoi (Bidirectional Optical Flow)",
+                value=True
+            )
+
+            h_c1, h_c2, h_c3, h_c4 = st.columns(4)
+            with h_c1:
+                tl_x = st.slider("1. Stânga-Sus X%", 0.0, 100.0, 18.0, 0.5)
+                tl_y = st.slider("1. Stânga-Sus Y%", 0.0, 100.0, 22.0, 0.5)
+            with h_c2:
+                tr_x = st.slider("2. Dreapta-Sus X%", 0.0, 100.0, 82.0, 0.5)
+                tr_y = st.slider("2. Dreapta-Sus Y%", 0.0, 100.0, 22.0, 0.5)
+            with h_c3:
+                br_x = st.slider("3. Dreapta-Jos X%", 0.0, 100.0, 98.0, 0.5)
+                br_y = st.slider("3. Dreapta-Jos Y%", 0.0, 100.0, 94.0, 0.5)
+            with h_c4:
+                bl_x = st.slider("4. Stânga-Jos X%", 0.0, 100.0, 2.0, 0.5)
+                bl_y = st.slider("4. Stânga-Jos Y%", 0.0, 100.0, 94.0, 0.5)
+
+            if "calib_preview_rgb" in st.session_state:
+                overlay_img = draw_4point_calibration_overlay(
+                    st.session_state["calib_preview_rgb"], tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y
+                )
+                st.image(overlay_img,
+                         caption=f"Cadru calibrare (secunda {calib_sec}s) — aliniează colțurile 1..4 pe liniile terenului",
+                         use_container_width=True)
     can_start = (uploaded_file is not None) or (len(youtube_url.strip()) > 0)
 
     if can_start and st.button("Pornește Analiza Tactică", type="primary"):
@@ -178,7 +307,12 @@ with tab_match:
                 "tl_x": tl_x, "tl_y": tl_y,
                 "tr_x": tr_x, "tr_y": tr_y,
                 "bl_x": bl_x, "bl_y": bl_y,
-                "br_x": br_x, "br_y": br_y
+                "br_x": br_x, "br_y": br_y,
+                "dst_x0": dst_x0,
+                "dst_x1": dst_x1,
+                "dst_y0": 0.0,
+                "dst_y1": 1.0,
+                "track_camera_motion": track_camera_motion
             }
             payload = {
                 "team_a": team_a_input,
