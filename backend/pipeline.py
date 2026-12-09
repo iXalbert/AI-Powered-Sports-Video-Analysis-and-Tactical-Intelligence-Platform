@@ -449,7 +449,10 @@ class VideoAnalysisPipeline:
             detected_pitch_kps = []
             if is_tactical:
                 tactical_frames_count += 1
-                detected_pitch_kps = mapper.update_from_frame(frame, frame_idx=frame_idx, player_boxes=p_xyxy_arr)
+                if use_auto_h:
+                    detected_pitch_kps = mapper.update_from_frame(frame)
+                else:
+                    detected_pitch_kps = mapper.update_from_frame(frame, frame_idx=frame_idx, player_boxes=p_xyxy_arr)
             else:
                 ignored_closeup_frames_count += 1
 
