@@ -18,14 +18,15 @@ COLOR_HINTS_LAB = {
 class TeamClassifier:
     """
     Clasifică jucătorii în 2 echipe pe baza culorii dominante a tricoului (K-Means în spațiul CIE-LAB),
-    ancorând automat clusterele pe culorile citite din tabela de scor sau selectate de utilizator.
+    eliminând automat pixelii de fond ai terenului (gazon verde, parchet sau gheață) din decupaj.
     """
-    def __init__(self, outlier_threshold: float = 72.0):
+    def __init__(self, outlier_threshold: float = 72.0, sport: str = "Fotbal (Football)"):
         self.kmeans = KMeans(n_clusters=2, n_init=10, random_state=42)
         self.calibration_samples = []
         self.is_calibrated = False
         self.team_colors_bgr = {0: (255, 140, 0), 1: (0, 215, 255)}
         self.outlier_threshold = outlier_threshold
+        self.sport = sport.lower()
 
     def extract_jersey_lab(self, frame: np.ndarray, bbox: np.ndarray) -> np.ndarray | None:
         h, w, _ = frame.shape
@@ -38,8 +39,8 @@ class TeamClassifier:
         if box_w < 8 or box_h < 14:
             return None
 
-        ty1 = y1 + int(box_h * 0.18)
-        ty2 = y1 + int(box_h * 0.55)
+        ty1 = y1 + int(box_h * 0.16)
+        ty2 = y1 + int(box_h * 0.52)
         tx1 = x1 + int(box_w * 0.25)
         tx2 = x2 - int(box_w * 0.25)
 
@@ -47,9 +48,22 @@ class TeamClassifier:
         if torso_crop.size == 0:
             return None
 
+        hsv_crop = cv2.cvtColor(torso_crop, cv2.COLOR_BGR2HSV)
         lab_crop = cv2.cvtColor(torso_crop, cv2.COLOR_BGR2LAB)
-        pixels = lab_crop.reshape(-1, 3).astype(np.float32)
-        return np.median(pixels, axis=0)
+
+        # Excludem pixelii de fond ai terenului ca să nu altereze culoarea tricoului
+        if any(k in self.sport for k in ("fotbal", "football", "rugby")):
+            bg_mask = (hsv_crop[:, :, 0] >= 32) & (hsv_crop[:, :, 0] <= 88) & (hsv_crop[:, :, 1] >= 40)
+        elif "hochei" in self.sport or "hockey" in self.sport:
+            bg_mask = (hsv_crop[:, :, 1] <= 35) & (hsv_crop[:, :, 2] >= 180)
+        else:
+            bg_mask = np.zeros(hsv_crop.shape[:2], dtype=bool)
+
+        fg_pixels = lab_crop[~bg_mask]
+        if len(fg_pixels) < 12:
+            fg_pixels = lab_crop.reshape(-1, 3)
+
+        return np.median(fg_pixels.astype(np.float32), axis=0)
 
     def collect_sample(self, frame: np.ndarray, bbox: np.ndarray):
         feat = self.extract_jersey_lab(frame, bbox)
