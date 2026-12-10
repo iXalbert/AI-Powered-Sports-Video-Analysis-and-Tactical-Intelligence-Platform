@@ -7,6 +7,7 @@ import hashlib
 from typing import Optional
 import cv2
 from fastapi import FastAPI, UploadFile, File, Form, BackgroundTasks, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 
@@ -19,8 +20,17 @@ from backend.benchmark import run_full_benchmark, evaluate_events_against_ground
 load_dotenv()
 
 app = FastAPI(title="AI Sports Tactical Analysis API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 STORAGE_DIR = "storage"
+UPLOADS_CACHE_DIR = os.path.join(STORAGE_DIR, "uploads_cache")
 os.makedirs(STORAGE_DIR, exist_ok=True)
+os.makedirs(UPLOADS_CACHE_DIR, exist_ok=True)
 os.makedirs(BENCHMARK_DIR, exist_ok=True)
 
 app.mount("/files", StaticFiles(directory=STORAGE_DIR), name="files")
@@ -29,6 +39,36 @@ app.mount("/benchmarks", StaticFiles(directory=BENCHMARK_DIR), name="benchmarks"
 jobs_status = {}
 benchmark_jobs = {}
 pipeline = VideoAnalysisPipeline(model_name="yolov8n.pt")
+
+
+@app.post("/api/upload_chunk")
+async def upload_video_chunk(
+    upload_id: str = Form(...),
+    chunk_index: int = Form(...),
+    total_chunks: int = Form(...),
+    filename: str = Form(...),
+    chunk: UploadFile = File(...)
+):
+    """Primește fișiere mari (150-500+ MB) în bucăți de 5 MB, fără limitări de proxy/tunel."""
+    safe_id = "".join(c for c in upload_id if c.isalnum() or c in ("-", "_"))[:40]
+    ext = os.path.splitext(filename)[1] or ".mp4"
+    temp_path = os.path.join(UPLOADS_CACHE_DIR, f"{safe_id}.part")
+    final_path = os.path.join(UPLOADS_CACHE_DIR, f"{safe_id}{ext}")
+
+    mode = "wb" if chunk_index == 0 else "ab"
+    data = await chunk.read()
+    with open(temp_path, mode) as f:
+        f.write(data)
+
+    if chunk_index + 1 >= total_chunks:
+        os.replace(temp_path, final_path)
+        return {
+            "status": "completed",
+            "file_id": f"{safe_id}{ext}",
+            "size_mb": round(os.path.getsize(final_path) / (1024 * 1024), 2)
+        }
+
+    return {"status": "uploading", "chunk_index": chunk_index}
 
 
 def run_analysis_job(
@@ -161,18 +201,19 @@ def execute_benchmark_task(
 async def get_preview_frame(
     sec: float = Form(0.0),
     youtube_url: str = Form(""),
+    file_id: str = Form(""),
     file: Optional[UploadFile] = File(None)
 ):
-    """
-    Extrage un singur cadru JPG la secunda `sec` dintr-un fișier MP4 încărcat sau dintr-un link YouTube,
-    pentru calibrarea interactivă în 4 puncte.
-    """
     temp_dir = os.path.join(STORAGE_DIR, "preview_cache")
     os.makedirs(temp_dir, exist_ok=True)
     video_path = None
 
     try:
-        if file is not None and file.filename:
+        if file_id and file_id.strip():
+            candidate = os.path.join(UPLOADS_CACHE_DIR, os.path.basename(file_id.strip()))
+            if os.path.exists(candidate):
+                video_path = candidate
+        elif file is not None and file.filename:
             safe_name = f"up_{os.path.basename(file.filename)}"
             video_path = os.path.join(temp_dir, safe_name)
             if not os.path.exists(video_path) or os.path.getsize(video_path) == 0:
@@ -185,10 +226,10 @@ async def get_preview_frame(
             if not os.path.exists(video_path) or os.path.getsize(video_path) < 50_000:
                 download_youtube_video(clean_url, video_path)
     except Exception as e:
-        return {"error": f"Eroare la descărcarea videoclipului: {e}"}
+        return {"error": f"Eroare la accesarea videoclipului: {e}"}
 
     if not video_path or not os.path.exists(video_path):
-        return {"error": "Nu s-a putut accesa videoclipul. Încarcă un fișier MP4 sau introdu un link YouTube valid."}
+        return {"error": "Nu s-a putut accesa videoclipul."}
 
     cap = cv2.VideoCapture(video_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
@@ -216,6 +257,8 @@ async def get_preview_frame(
 async def start_analysis(
     background_tasks: BackgroundTasks,
     file: Optional[UploadFile] = File(None),
+    file_id: Optional[str] = Form(None),
+    original_filename: Optional[str] = Form(None),
     youtube_url: Optional[str] = Form(None),
     team_a: str = Form("Team A"),
     team_b: str = Form("Team B"),
@@ -228,7 +271,8 @@ async def start_analysis(
     model_name: str = Form("yolov8n.pt"),
     tracker_name: str = Form("bytetrack.yaml")
 ):
-    if not file and not (youtube_url and youtube_url.strip()):
+    has_file_id = bool(file_id and file_id.strip())
+    if not file and not has_file_id and not (youtube_url and youtube_url.strip()):
         raise HTTPException(status_code=400, detail="Încarcă un fișier video sau introdu un link YouTube.")
 
     session_id = str(uuid.uuid4())[:8]
@@ -236,9 +280,15 @@ async def start_analysis(
     os.makedirs(session_dir, exist_ok=True)
 
     input_path = os.path.join(session_dir, "input.mp4")
-    video_title = "Uploaded Clip"
+    video_title = original_filename or "Uploaded Clip"
 
-    if file and file.filename:
+    if has_file_id:
+        cached_upload = os.path.join(UPLOADS_CACHE_DIR, os.path.basename(file_id.strip()))
+        if not os.path.exists(cached_upload):
+            raise HTTPException(status_code=404, detail="Fișierul încărcat nu a fost găsit pe server.")
+        shutil.copy2(cached_upload, input_path)
+        clean_url = None
+    elif file and file.filename:
         video_title = file.filename
         with open(input_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
@@ -277,9 +327,6 @@ async def start_analysis(
 
 @app.post("/api/swap_teams/{session_id}")
 def swap_teams_and_video(session_id: str):
-    """
-    Inversează Echipa 1 și Echipa 2 atât în statistici, cât și în videoclipul randat + radarul 2D.
-    """
     session_dir = os.path.join(STORAGE_DIR, session_id)
     input_path = os.path.join(session_dir, "input.mp4")
     result_file = os.path.join(session_dir, "final_result.json")
@@ -389,7 +436,7 @@ async def start_benchmark(
     session_id: Optional[str] = Form(None),
     models: str = Form("yolov8n.pt,yolov8s.pt,yolo11n.pt,rtdetr-l.pt"),
     trackers: str = Form("bytetrack.yaml,botsort.yaml"),
-    devices: str = Form("mps"),
+    devices: str = Form("cuda"),
     max_frames: int = Form(90)
 ):
     bench_id = str(uuid.uuid4())[:8]

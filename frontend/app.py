@@ -1,14 +1,15 @@
 import os
+import math
+import uuid
 import json
 import time
-import tempfile
+import base64
 import cv2
 import numpy as np
 import requests
 import pandas as pd
 import streamlit as st
 
-import os
 API_URL = os.getenv("TACTICAL_API_URL", "http://127.0.0.1:8000")
 
 SPORTS_LIST = [
@@ -38,14 +39,11 @@ st.set_page_config(
     page_title="Tactical AI",
     page_icon="🏆",
     layout="wide",
-    initial_sidebar_state="collapsed"
+    initial_sidebar_state="expanded"
 )
 
 st.markdown(
     """
-    <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <meta name="apple-mobile-web-app-title" content="Tactical AI">
     <style>
         .stButton > button {
             min-height: 46px;
@@ -56,60 +54,72 @@ st.markdown(
             width: 100% !important;
             border-radius: 12px;
         }
-        @media (max-width: 768px) {
-            .block-container {
-                padding-top: 1.2rem;
-                padding-left: 0.8rem;
-                padding-right: 0.8rem;
-            }
-        }
     </style>
     """,
     unsafe_allow_html=True
 )
 
 
+def upload_large_file_chunked(uploaded_file) -> str | None:
+    """Urcă fișiere de 150-500+ MB pe bucăți de 5 MB cu bară de progres, o singură dată."""
+    file_sig = f"{uploaded_file.name}_{uploaded_file.size}"
+    if st.session_state.get("uploaded_file_sig") == file_sig and st.session_state.get("uploaded_file_id"):
+        return st.session_state["uploaded_file_id"]
+
+    chunk_size = 5 * 1024 * 1024  # 5 MB per cerere
+    total_size = uploaded_file.size
+    total_chunks = max(1, math.ceil(total_size / chunk_size))
+    upload_id = str(uuid.uuid4())[:12]
+
+    prog = st.progress(0, text=f"Se încarcă {uploaded_file.name} ({round(total_size / (1024*1024), 1)} MB) pe serverul GPU...")
+    uploaded_file.seek(0)
+    file_id = None
+
+    for idx in range(total_chunks):
+        chunk_bytes = uploaded_file.read(chunk_size)
+        files = {"chunk": ("chunk.bin", chunk_bytes, "application/octet-stream")}
+        data = {
+            "upload_id": upload_id,
+            "chunk_index": str(idx),
+            "total_chunks": str(total_chunks),
+            "filename": uploaded_file.name,
+        }
+        r = requests.post(f"{API_URL}/api/upload_chunk", files=files, data=data, timeout=60)
+        if not r.ok:
+            prog.empty()
+            st.error(f"Eroare la încărcarea bucății {idx+1}/{total_chunks}: HTTP {r.status_code}")
+            return None
+        resp = r.json()
+        pct = int(((idx + 1) / total_chunks) * 100)
+        prog.progress(pct, text=f"Încărcare pe GPU: {pct}% ({idx+1}/{total_chunks} pachete)")
+        if resp.get("status") == "completed":
+            file_id = resp.get("file_id")
+
+    prog.empty()
+    if file_id:
+        st.session_state["uploaded_file_sig"] = file_sig
+        st.session_state["uploaded_file_id"] = file_id
+    return file_id
+
+
 def render_backend_video(relative_url: str):
     if not relative_url:
         return
     full_url = f"{API_URL}{relative_url}"
-    try:
-        r = requests.get(full_url, timeout=30)
-        if r.status_code == 200 and len(r.content) > 1000:
-            st.video(r.content)
-        else:
-            st.warning(f"Nu s-a putut descărca video-ul prin tunel (status {r.status_code}). Încearcă un clip mai scurt (Durată analizată = 30–60s) sau descarcă-l direct: {full_url}")
-    except Exception as e:
-        st.warning(f"Videoclipul este prea mare pentru tunelul Cloudflare ({e}). Setează 'Durată analizată = 45' secunde sau descarcă-l direct: {full_url}")
+    # Redare nativă prin HTTP Range Streaming (nu încarcă tot fișierul în RAM-ul Python și nu lovește limita Cloudflare)
+    st.video(full_url)
+    st.caption(f"🎬 Streaming direct H.264 | [Deschide / Descarcă Video în tab nou]({full_url})")
 
 
 def render_backend_image(relative_url: str, caption: str = None):
     if not relative_url:
         return
     try:
-        r = requests.get(f"{API_URL}{relative_url}")
+        r = requests.get(f"{API_URL}{relative_url}", timeout=20)
         if r.status_code == 200:
             st.image(r.content, caption=caption, use_container_width=True)
     except Exception as e:
         st.error(f"Nu s-a putut încărca imaginea: {e}")
-
-
-def extract_preview_frame_from_bytes(video_bytes: bytes, sec: float = 0.0) -> np.ndarray | None:
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
-        tmp.write(video_bytes)
-        tmp_path = tmp.name
-    try:
-        cap = cv2.VideoCapture(tmp_path)
-        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(sec * fps))
-        ret, frame = cap.read()
-        cap.release()
-        if ret:
-            return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-    return None
 
 
 def draw_4point_calibration_overlay(img_rgb: np.ndarray, tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y) -> np.ndarray:
@@ -143,26 +153,27 @@ st.title("🏆 AI Sports Video Analysis & Tactical Intelligence")
 with st.sidebar:
     st.header("🗂️ Istoric Meciuri Analizate")
     try:
-        saved_sessions = requests.get(f"{API_URL}/api/sessions", timeout=2).json()
+        saved_sessions = requests.get(f"{API_URL}/api/sessions", timeout=4).json()
     except Exception:
         saved_sessions = []
 
     if saved_sessions:
         session_map = {s["label"]: s["session_id"] for s in saved_sessions}
-        chosen_label = st.selectbox("Încarcă o analiză salvată:", list(session_map.keys()))
-        if st.button("📂 Deschide Analiza", use_container_width=True):
+        labels_list = list(session_map.keys())
+        chosen_label = st.selectbox("Încarcă o analiză salvată:", labels_list, index=0)
+        if st.button("📂 Deschide Analiza", type="primary", use_container_width=True):
             sid = session_map[chosen_label]
-            st.session_state["results"] = requests.get(f"{API_URL}/api/results/{sid}").json()
-            st.session_state["last_session_id"] = sid
-            st.session_state.pop("active_phase_clip", None)
+            r_res = requests.get(f"{API_URL}/api/results/{sid}", timeout=15)
+            if r_res.status_code == 200:
+                st.session_state["results"] = r_res.json()
+                st.session_state["last_session_id"] = sid
+                st.session_state.pop("active_phase_clip", None)
+                st.rerun()
     else:
         st.caption("Nicio analiză salvată încă.")
 
 tab_match, tab_bench = st.tabs(["🎥 Analiză Tactică Multi-Sport", "📊 Benchmark & Evaluare Licență"])
 
-# ==========================================
-# TAB 1: ANALIZA TACTICA MULTI-SPORT
-# ==========================================
 with tab_match:
     selected_sport = st.selectbox("🏅 Selectează sportul din videoclip:", SPORTS_LIST, index=0)
 
@@ -178,15 +189,20 @@ with tab_match:
 
     source_type = st.radio(
         "Alege sursa videoclipului:",
-        ["📁 Încarcă fișier video (MP4 / AVI / MOV)", "▶️ Link YouTube (URL)"],
+        ["📁 Încarcă fișier video (MP4 / AVI / MOV — suportă 200+ MB)", "▶️ Link YouTube (URL)"],
         horizontal=True
     )
 
     uploaded_file = None
     youtube_url = ""
+    cached_file_id = None
 
     if source_type.startswith("📁"):
         uploaded_file = st.file_uploader("Selectează clipul video", type=["mp4", "avi", "mov"], key="match_uploader")
+        if uploaded_file is not None:
+            cached_file_id = upload_large_file_chunked(uploaded_file)
+            if cached_file_id:
+                st.success(f"✅ Fișier pregătit pe GPU: `{uploaded_file.name}` ({round(uploaded_file.size / (1024*1024), 1)} MB)")
     else:
         youtube_url = st.text_input("Lipește link-ul YouTube al meciului/rezumatului:", placeholder="https://www.youtube.com/watch?v=...")
 
@@ -222,7 +238,6 @@ with tab_match:
         )
         auto_homography = calib_mode.startswith("🤖")
 
-        # Valori implicite pentru cele 4 colțuri
         tl_x, tl_y = 18.0, 22.0
         tr_x, tr_y = 82.0, 22.0
         bl_x, bl_y = 2.0, 94.0
@@ -243,31 +258,25 @@ with tab_match:
             c_sec_col, c_btn_col = st.columns([3, 1])
             with c_sec_col:
                 calib_sec = st.number_input(
-                    "⏱️ Secunda cadrului de calibrare (alege un moment în care se vede clar terenul, independent de secunda de start a analizei):",
+                    "⏱️ Secunda cadrului de calibrare:",
                     min_value=0.0,
                     value=float(start_sec),
                     step=1.0
                 )
             with c_btn_col:
                 st.write("")
-                load_frame_clicked = st.button("🖼️ Încarcă Cadrul (MP4 / YouTube)", use_container_width=True)
+                load_frame_clicked = st.button("🖼️ Încarcă Cadrul", use_container_width=True)
 
-            if load_frame_clicked or (
-                    uploaded_file is not None and st.session_state.get("last_calib_sec") != calib_sec):
-                with st.spinner("Se extrage cadrul din video (MP4 / YouTube)..."):
-                    if uploaded_file is not None:
-                        files_prev = {"file": (uploaded_file.name, uploaded_file.getvalue(), "video/mp4")}
-                        r_prev = requests.post(f"{API_URL}/api/preview_frame", files=files_prev,
-                                               data={"sec": str(calib_sec)})
+            if load_frame_clicked or (cached_file_id is not None and st.session_state.get("last_calib_sec") != calib_sec):
+                with st.spinner("Se extrage cadrul de calibrare..."):
+                    if cached_file_id is not None:
+                        r_prev = requests.post(f"{API_URL}/api/preview_frame", data={"sec": str(calib_sec), "file_id": cached_file_id})
                     elif youtube_url.strip():
-                        r_prev = requests.post(f"{API_URL}/api/preview_frame",
-                                               data={"sec": str(calib_sec), "youtube_url": youtube_url.strip()})
+                        r_prev = requests.post(f"{API_URL}/api/preview_frame", data={"sec": str(calib_sec), "youtube_url": youtube_url.strip()})
                     else:
                         r_prev = None
 
                     if r_prev is not None and r_prev.status_code == 200 and "image_b64" in r_prev.json():
-                        import base64
-
                         raw_jpg = base64.b64decode(r_prev.json()["image_b64"])
                         arr = np.frombuffer(raw_jpg, dtype=np.uint8)
                         bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -299,10 +308,9 @@ with tab_match:
                 overlay_img = draw_4point_calibration_overlay(
                     st.session_state["calib_preview_rgb"], tl_x, tl_y, tr_x, tr_y, br_x, br_y, bl_x, bl_y
                 )
-                st.image(overlay_img,
-                         caption=f"Cadru calibrare (secunda {calib_sec}s) — aliniează colțurile 1..4 pe liniile terenului",
-                         use_container_width=True)
-    can_start = (uploaded_file is not None) or (len(youtube_url.strip()) > 0)
+                st.image(overlay_img, caption=f"Cadru calibrare (secunda {calib_sec}s)", use_container_width=True)
+
+    can_start = (cached_file_id is not None) or (len(youtube_url.strip()) > 0)
 
     if can_start and st.button("Pornește Analiza Tactică", type="primary"):
         with st.spinner("Se inițializează sesiunea de analiză..."):
@@ -316,7 +324,8 @@ with tab_match:
                 "dst_x1": dst_x1,
                 "dst_y0": 0.0,
                 "dst_y1": 1.0,
-                "track_camera_motion": track_camera_motion
+                "track_camera_motion": track_camera_motion,
+                "calib_sec": calib_sec
             }
             payload = {
                 "team_a": team_a_input,
@@ -330,14 +339,20 @@ with tab_match:
                 "model_name": selected_match_model,
                 "tracker_name": selected_match_tracker
             }
-            if uploaded_file is not None:
-                files = {"file": (uploaded_file.name, uploaded_file.getvalue(), "video/mp4")}
-                res = requests.post(f"{API_URL}/api/analyze", files=files, data=payload)
+            if cached_file_id is not None:
+                payload["file_id"] = cached_file_id
+                payload["original_filename"] = uploaded_file.name if uploaded_file else "video.mp4"
+                res = requests.post(f"{API_URL}/api/analyze", data=payload)
             else:
                 payload["youtube_url"] = youtube_url.strip()
                 res = requests.post(f"{API_URL}/api/analyze", data=payload)
 
-            session_id = res.json()["session_id"]
+            if res.ok and res.text.strip():
+                data = res.json()
+                session_id = data["session_id"]
+            else:
+                st.error(f"Eroare Backend (Status {res.status_code}): {res.text[:500]}")
+                st.stop()
             st.session_state["last_session_id"] = session_id
 
         progress_bar = st.progress(0)
@@ -353,7 +368,7 @@ with tab_match:
             if state == "completed":
                 st.session_state["results"] = requests.get(f"{API_URL}/api/results/{session_id}").json()
                 st.session_state.pop("active_phase_clip", None)
-                break
+                st.rerun()
             elif state == "failed":
                 st.error(f"Eroare la procesare: {status_res.get('error')}")
                 break
@@ -394,8 +409,6 @@ with tab_match:
         st.divider()
 
         st.subheader("🎬 Explorer Evenimente & Faze (Secvențe de 10s: 5s înainte + 5s după)")
-        st.caption("Caută pase, șuturi/aruncări, ocazii pe flancuri sau sari direct la orice secundă din meci.")
-
         events = stats.get("timeline_events", [])
         f_col1, f_col2 = st.columns([2, 1])
         with f_col1:
@@ -528,57 +541,44 @@ with tab_match:
             render_team_card(t1, h1_url)
 
         st.divider()
-
         st.subheader("📈 Timeline Dinamică Atac / Apărare")
         render_backend_image(visuals["timeline_url"])
 
         st.divider()
-
         st.subheader("🧠 Raport Tactic Comparativ")
         st.info(f"**Strategie Dominantă:** {report.get('dominant_strategy')}")
         for obs in report.get("key_observations", []):
             st.write(f"- {obs}")
         st.write(f"**Recomandare Antrenor:** {report.get('tactical_recommendation')}")
 
-# ==========================================
-# TAB 2: BENCHMARK & EVALUARE LICENTA
-# ==========================================
 with tab_bench:
-    st.subheader("🔬 Evaluare Cantitativă & Studiu de Ablație (Modele, Trackere & Hardware)")
-    st.write("Compară arhitecturi diferite (YOLOv8, YOLOv11, YOLOv5u, RT-DETR Transformer, Football Fine-Tuned) și algoritmi de tracking (ByteTrack vs. BoT-SORT).")
-
+    st.subheader("🔬 Evaluare Cantitativă & Studiu de Ablație")
     b_col1, b_col2 = st.columns(2)
     with b_col1:
         selected_models = st.multiselect(
-            "Modele de Detecție de comparat:",
+            "Modele de Detecție:",
             ["yolov8n.pt", "yolov8s.pt", "yolov8m.pt", "yolo11n.pt", "yolo11s.pt", "yolov5su.pt", "rtdetr-l.pt", "models/football_yolov8.pt"],
             default=["yolov8n.pt", "yolov8s.pt", "yolo11n.pt", "rtdetr-l.pt"]
         )
     with b_col2:
         selected_trackers = st.multiselect(
-            "Algoritmi Tracking (ByteTrack vs. BoT-SORT):",
+            "Algoritmi Tracking:",
             ["bytetrack.yaml", "botsort.yaml"],
             default=["bytetrack.yaml", "botsort.yaml"]
         )
 
     b_col3, b_col4 = st.columns(2)
     with b_col3:
-        selected_devices = st.multiselect(
-            "Dispozitive Hardware:",
-            ["mps", "cpu"],
-            default=["mps"]
-        )
+        selected_devices = st.multiselect("Dispozitive Hardware:", ["cuda", "mps", "cpu"], default=["cuda"])
     with b_col4:
-        eval_frames = st.slider("Număr cadre evaluate per configurație:", min_value=60, max_value=240, value=90, step=30)
+        eval_frames = st.slider("Număr cadre evaluate:", min_value=60, max_value=240, value=90, step=30)
 
-    bench_file = st.file_uploader("Încarcă un clip de referință (sau lasă gol pentru a folosi ultimul meci analizat)", type=["mp4", "avi", "mov"], key="bench_uploader")
+    bench_file = st.file_uploader("Încarcă un clip de referință", type=["mp4", "avi", "mov"], key="bench_uploader")
     last_sid = st.session_state.get("last_session_id", "")
 
     if st.button("🚀 Rulează Benchmark Comparativ", type="primary"):
         if not bench_file and not last_sid:
-            st.warning("Încarcă un clip video aici sau analizează mai întâi un clip în primul tab.")
-        elif not selected_models or not selected_trackers or not selected_devices:
-            st.warning("Selectează cel puțin un model, un tracker și un dispozitiv.")
+            st.warning("Încarcă un clip video aici sau analizează mai întâi un clip.")
         else:
             data_payload = {
                 "models": ",".join(selected_models),
@@ -613,67 +613,6 @@ with tab_bench:
     if "bench_output" in st.session_state:
         b_out = st.session_state["bench_output"]
         df = pd.DataFrame(b_out["results"])
-
-        st.divider()
-        st.subheader("📋 Tabel Rezultate Experimentale")
         st.dataframe(df, use_container_width=True)
-
-        csv_bytes = df.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            "⬇️ Descarcă Tabelul CSV (benchmark_results.csv)",
-            data=csv_bytes,
-            file_name="benchmark_results.csv",
-            mime="text/csv"
-        )
-
-        st.subheader("📈 Grafice Comparative (salvate automat în folderul benchmarks/)")
-        render_backend_image(b_out["urls"]["perf_chart"], caption="Comparație FPS și Latență (Modele, Trackere & Hardware)")
-        render_backend_image(b_out["urls"]["acc_chart"], caption="Comparație Detecție și Stabilitate Tracking")
-
-    st.divider()
-    st.subheader("🎯 Validare Acuratețe Evenimente (Ground Truth Manual vs. Sistem)")
-    st.write("Compară fazele detectate automat pe meciul activ cu adnotările tale manuale (Playbook Secțiunea 7).")
-
-    if "results" not in st.session_state:
-        st.info("Deschide sau analizează mai întâi un meci în Tab 1 (sau din Istoric) pentru a-l evalua.")
-    else:
-        res_data = st.session_state["results"]
-        active_sid = res_data["session_id"]
-        t0_n = res_data["stats"]["teams"]["0"]["name"]
-        t1_n = res_data["stats"]["teams"]["1"]["name"]
-
-        tol_sec = st.slider("Fereastră de toleranță timestamp (± secunde):", min_value=1.0, max_value=10.0, value=3.0, step=0.5)
-
-        default_gt = pd.DataFrame([
-            {"timestamp_sec": 4.0, "attacking_team": t0_n, "flank": "Dreapta"},
-            {"timestamp_sec": 10.0, "attacking_team": t1_n, "flank": "Centru"},
-            {"timestamp_sec": 16.0, "attacking_team": t0_n, "flank": "Stânga"},
-        ])
-        st.caption("Editează tabelul de mai jos cu momentele reale observate de tine în videoclip (poți adăuga/șterge rânduri):")
-        edited_gt = st.data_editor(default_gt, num_rows="dynamic", use_container_width=True)
-
-        if st.button("📐 Calculează Metricile de Acuratețe (Precision / Recall / F1)"):
-            gt_records = edited_gt.dropna(subset=["timestamp_sec"]).to_dict(orient="records")
-            r_gt = requests.post(
-                f"{API_URL}/api/evaluate_ground_truth/{active_sid}",
-                data={"ground_truth_json": pd.Series(gt_records).to_json(orient="values"), "tolerance_sec": str(tol_sec)}
-            )
-            if r_gt.status_code == 200:
-                m = r_gt.json()
-                g1, g2, g3, g4 = st.columns(4)
-                g1.metric("Precision", f"{m['precision_pct']}%")
-                g2.metric("Recall", f"{m['recall_pct']}%")
-                g3.metric("F1-Score", f"{m['f1_score_pct']}%")
-                g4.metric("Eroare Medie Timp", f"{m['mean_timestamp_error_sec']} s")
-
-                g5, g6 = st.columns(2)
-                g5.metric("Acuratețe Atribuire Echipă", f"{m['team_attribution_acc_pct']}%")
-                g6.metric("Acuratețe Clasificare Flanc", f"{m['flank_classification_acc_pct']}%")
-
-                gt_df = pd.DataFrame([m])
-                st.download_button(
-                    "⬇️ Descarcă Raport Ground Truth (CSV)",
-                    data=gt_df.to_csv(index=False).encode("utf-8"),
-                    file_name="ground_truth_evaluation.csv",
-                    mime="text/csv"
-                )
+        render_backend_image(b_out["urls"]["perf_chart"])
+        render_backend_image(b_out["urls"]["acc_chart"])

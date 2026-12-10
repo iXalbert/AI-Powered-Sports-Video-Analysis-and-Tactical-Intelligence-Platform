@@ -4,6 +4,8 @@ port = 8501
 headless = true
 enableCORS = false
 enableXsrfProtection = false
+maxUploadSize = 1000
+maxMessageSize = 1000
 
 [browser]
 gatherUsageStats = false
