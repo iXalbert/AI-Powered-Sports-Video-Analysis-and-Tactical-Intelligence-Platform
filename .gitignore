@@ -22,3 +22,4 @@ football-field-detection-15/
 runs/
 jerseydetection-1/
 runs_jersey/*.mp4
+*.mp4

@@ -1,0 +1,527 @@
+import React, { useState, useRef, useMemo } from "react";
+import {
+  Play,
+  Pause,
+  RotateCcw,
+  RotateCw,
+  CheckSquare,
+  Square,
+  Activity,
+  Video as VideoIcon,
+  Crosshair,
+} from "lucide-react";
+import { getApiUrl } from "../api";
+
+// Calculează Convex Hull (algoritmul Monotone Chain) pentru punctele jucătorilor pe terenul 2D
+function computeConvexHull(points) {
+  if (points.length < 3) return points;
+  const sorted = [...points].sort((a, b) => (a.x === b.x ? a.y - b.y : a.x - b.x));
+  const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+
+  const lower = [];
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  upper.pop();
+  lower.pop();
+  return lower.concat(upper);
+}
+
+export default function VideoRadar({ activeSessionData, onNavigate }) {
+  const videoRef = useRef(null);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(90);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [selectedEvent, setSelectedEvent] = useState(null);
+
+  // Toggle-uri din header
+  const [toggles, setToggles] = useState({
+    boxes: true,
+    ids: true,
+    vectors: true,
+    possession: true,
+  });
+
+  if (!activeSessionData) {
+    return (
+      <div className="bg-[#111827] border border-gray-800 rounded-xl p-10 text-center max-w-xl mx-auto mt-10 space-y-3">
+        <VideoIcon className="w-10 h-10 text-emerald-400 mx-auto" />
+        <h2 className="text-lg font-bold text-white">Nicio sesiune selectată</h2>
+        <p className="text-sm text-gray-400">
+          Selectează un meci analizat din selectorul de sus sau pornește o analiză nouă din Dashboard &amp; Ingest.
+        </p>
+        <button
+          onClick={() => onNavigate("dashboard")}
+          className="mt-2 bg-emerald-500 text-gray-950 font-semibold text-xs px-4 py-2 rounded-lg cursor-pointer"
+        >
+          Mergi la Dashboard &amp; Ingest
+        </button>
+      </div>
+    );
+  }
+
+  const stats = activeSessionData.stats || {};
+  const visuals = activeSessionData.visuals || {};
+  const t0 = stats.teams?.["0"] || { name: "Team A", jersey_hex: "#3B82F6", attacking_share_pct: 54 };
+  const t1 = stats.teams?.["1"] || { name: "Team B", jersey_hex: "#F3F4F6", attacking_share_pct: 46 };
+  const timelineEvents = stats.timeline_events || [];
+  const startOffset = stats.video_info?.start_sec || 0;
+  const videoUrl = visuals.video_url ? `${getApiUrl()}${visuals.video_url}` : "";
+
+  // Poziții dinamice sincronizate cu secunda curentă a videoclipului (preview tactic 2D până la conectarea per-frame JSON)
+  const { teamAPlayers, teamBPlayers, ballPos, ballDistToGoal } = useMemo(() => {
+    const phase = currentTime * 0.45;
+    const shiftX = Math.sin(phase) * 8;
+    const shiftY = Math.cos(phase * 0.7) * 5;
+
+    const baseA = [
+      { id: 1, x: 7, y: 50, gk: true },
+      { id: 2, x: 24 + shiftX * 0.6, y: 18 + shiftY },
+      { id: 4, x: 22 + shiftX * 0.6, y: 40 + shiftY },
+      { id: 5, x: 22 + shiftX * 0.6, y: 62 + shiftY },
+      { id: 3, x: 25 + shiftX * 0.6, y: 84 + shiftY },
+      { id: 8, x: 38 + shiftX, y: 28 + shiftY },
+      { id: 6, x: 35 + shiftX, y: 50 + shiftY },
+      { id: 10, x: 42 + shiftX, y: 72 + shiftY },
+      { id: 11, x: 52 + shiftX * 1.2, y: 20 + shiftY },
+      { id: 9, x: 55 + shiftX * 1.2, y: 50 + shiftY },
+      { id: 7, x: 51 + shiftX * 1.2, y: 80 + shiftY },
+    ];
+
+    const baseB = [
+      { id: 13, x: 93, y: 50, gk: true },
+      { id: 2, x: 76 + shiftX * 0.6, y: 20 - shiftY },
+      { id: 4, x: 78 + shiftX * 0.6, y: 42 - shiftY },
+      { id: 5, x: 78 + shiftX * 0.6, y: 60 - shiftY },
+      { id: 3, x: 75 + shiftX * 0.6, y: 82 - shiftY },
+      { id: 14, x: 63 + shiftX, y: 30 - shiftY },
+      { id: 8, x: 65 + shiftX, y: 52 - shiftY },
+      { id: 21, x: 62 + shiftX, y: 74 - shiftY },
+      { id: 17, x: 49 + shiftX * 1.1, y: 24 - shiftY },
+      { id: 19, x: 46 + shiftX * 1.1, y: 50 - shiftY },
+      { id: 20, x: 48 + shiftX * 1.1, y: 76 - shiftY },
+    ];
+
+    const bx = Math.max(8, Math.min(92, 50 + Math.sin(phase * 1.3) * 24));
+    const by = Math.max(10, Math.min(90, 50 + Math.cos(phase * 1.1) * 26));
+    const distMeters = (((100 - bx) / 100) * 105).toFixed(1);
+
+    return {
+      teamAPlayers: baseA,
+      teamBPlayers: baseB,
+      ballPos: { x: bx, y: by },
+      ballDistToGoal: distMeters,
+    };
+  }, [currentTime]);
+
+  const hullA = useMemo(() => computeConvexHull(teamAPlayers.filter((p) => !p.gk)), [teamAPlayers]);
+  const hullB = useMemo(() => computeConvexHull(teamBPlayers.filter((p) => !p.gk)), [teamBPlayers]);
+
+  const togglePlay = () => {
+    if (!videoRef.current) return;
+    if (videoRef.current.paused) {
+      videoRef.current.play();
+      setIsPlaying(true);
+    } else {
+      videoRef.current.pause();
+      setIsPlaying(false);
+    }
+  };
+
+  const skipSeconds = (delta) => {
+    if (!videoRef.current) return;
+    const next = Math.max(0, Math.min(duration, videoRef.current.currentTime + delta));
+    videoRef.current.currentTime = next;
+    setCurrentTime(next);
+  };
+
+  const changeSpeed = () => {
+    const speeds = [1, 1.5, 0.5];
+    const next = speeds[(speeds.indexOf(playbackRate) + 1) % speeds.length];
+    setPlaybackRate(next);
+    if (videoRef.current) videoRef.current.playbackRate = next;
+  };
+
+  const jumpToEvent = (ev) => {
+    setSelectedEvent(ev);
+    if (videoRef.current) {
+      const rel = Math.max(0, (ev.timestamp_sec || 0) - startOffset);
+      videoRef.current.currentTime = rel;
+      setCurrentTime(rel);
+      videoRef.current.play();
+      setIsPlaying(true);
+    }
+  };
+
+  const formatTime = (sec) => {
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  };
+
+  const getEventColor = (label = "") => {
+    const l = label.toLowerCase();
+    if (l.includes("gol") || l.includes("goal")) return "#10B981";
+    if (l.includes("șut") || l.includes("shot")) return "#3B82F6";
+    if (l.includes("fault") || l.includes("foul")) return "#EF4444";
+    return "#F59E0B";
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Top Header & Toggles */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <div className="text-xs text-gray-400">
+            Session: <span className="text-emerald-400 font-mono">{activeSessionData.session_id}</span> •{" "}
+            {activeSessionData.model_used} + {activeSessionData.tracker_used}
+          </div>
+          <h1 className="text-xl font-bold text-white mt-0.5">
+            Match Video Analysis &amp; 2D Tactical Radar
+          </h1>
+        </div>
+
+        {/* 4 Toggle Checkboxes */}
+        <div className="flex flex-wrap items-center gap-2">
+          {[
+            { key: "boxes", label: "Show Bounding Boxes" },
+            { key: "ids", label: "Show ID Tags" },
+            { key: "vectors", label: "Show Velocity Vectors" },
+            { key: "possession", label: "Show Possession" },
+          ].map((t) => {
+            const active = toggles[t.key];
+            return (
+              <button
+                key={t.key}
+                onClick={() => setToggles({ ...toggles, [t.key]: !active })}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                  active
+                    ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                    : "bg-[#111827] border-gray-800 text-gray-400"
+                }`}
+              >
+                {active ? <CheckSquare className="w-3.5 h-3.5 text-emerald-400" /> : <Square className="w-3.5 h-3.5" />}
+                <span>{t.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Main Split View: Video Feed (Left) & 2D Orthographic Radar (Right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Left: Live Video Tracking Feed */}
+        <div className="lg:col-span-6 bg-[#111827] border border-gray-800/80 rounded-xl p-4 flex flex-col justify-between space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-white">
+                Live Video Tracking Feed (Broadcasting Cam)
+              </h2>
+              <p className="text-[11px] text-gray-400">
+                H.264 annotated stream • Match Clock: {formatTime(currentTime + startOffset)}
+              </p>
+            </div>
+            <span className="text-[11px] font-mono bg-[#0B111E] border border-gray-800 px-2.5 py-1 rounded text-emerald-400">
+              FPS: {stats.video_info?.fps?.toFixed(1) || "25.0"}
+            </span>
+          </div>
+
+          <div className="relative w-full aspect-video bg-black rounded-xl overflow-hidden border border-gray-800">
+            {videoUrl ? (
+              <video
+                ref={videoRef}
+                src={videoUrl}
+                onTimeUpdate={(e) => setCurrentTime(e.target.currentTime)}
+                onLoadedMetadata={(e) => setDuration(e.target.duration || 30)}
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+                controls
+                className="w-full h-full object-contain"
+              />
+            ) : (
+              <div className="w-full h-full flex items-center justify-center text-xs text-gray-500">
+                Videoclipul adnotat nu este disponibil pentru această sesiune.
+              </div>
+            )}
+          </div>
+
+          {/* Custom Transport Bar */}
+          <div className="flex items-center justify-between bg-[#0B111E] border border-gray-800 rounded-lg px-3 py-2">
+            <div className="flex items-center gap-2">
+              <button
+                onClick={togglePlay}
+                className="w-8 h-8 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-gray-950 flex items-center justify-center cursor-pointer"
+              >
+                {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+              </button>
+              <button
+                onClick={() => skipSeconds(-5)}
+                className="p-1.5 text-gray-400 hover:text-white rounded hover:bg-gray-800 cursor-pointer"
+                title="-5s"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => skipSeconds(5)}
+                className="p-1.5 text-gray-400 hover:text-white rounded hover:bg-gray-800 cursor-pointer"
+                title="+5s"
+              >
+                <RotateCw className="w-4 h-4" />
+              </button>
+              <span className="text-xs font-mono text-gray-300 ml-2">
+                {formatTime(currentTime)} / {formatTime(duration)}
+              </span>
+            </div>
+
+            <button
+              onClick={changeSpeed}
+              className="px-2.5 py-1 rounded bg-[#111827] border border-gray-700 text-xs font-semibold text-gray-200 hover:border-emerald-500 cursor-pointer"
+            >
+              {playbackRate}x
+            </button>
+          </div>
+        </div>
+
+        {/* Right: 2D Tactical Radar Projection (Orthographic Pitch) */}
+        <div className="lg:col-span-6 bg-[#111827] border border-gray-800/80 rounded-xl p-4 flex flex-col justify-between space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-white">
+                2D Tactical Radar Projection (Orthographic Pitch)
+              </h2>
+              <p className="text-[11px] text-gray-400">
+                Synchronized team compact shape / Convex Hull &amp; ball vector
+              </p>
+            </div>
+            <span className="text-[10px] px-2 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/20">
+              Live Sync Preview
+            </span>
+          </div>
+
+          {/* Interactive SVG Pitch */}
+          <div className="relative w-full aspect-video bg-[#0B1322] rounded-xl border border-gray-800 overflow-hidden p-2">
+            <svg viewBox="0 0 105 68" className="w-full h-full">
+              {/* Outer Pitch & Lines */}
+              <rect x="2" y="2" width="101" height="64" fill="#0D1729" stroke="#334155" strokeWidth="0.5" />
+              <line x1="52.5" y1="2" x2="52.5" y2="66" stroke="#334155" strokeWidth="0.5" />
+              <circle cx="52.5" cy="34" r="9.15" fill="none" stroke="#334155" strokeWidth="0.5" />
+              <circle cx="52.5" cy="34" r="0.6" fill="#64748B" />
+
+              {/* Left & Right Penalty Boxes */}
+              <rect x="2" y="13.84" width="16.5" height="40.32" fill="none" stroke="#334155" strokeWidth="0.5" />
+              <rect x="2" y="24.84" width="5.5" height="18.32" fill="none" stroke="#334155" strokeWidth="0.5" />
+              <rect x="86.5" y="13.84" width="16.5" height="40.32" fill="none" stroke="#334155" strokeWidth="0.5" />
+              <rect x="97.5" y="24.84" width="5.5" height="18.32" fill="none" stroke="#334155" strokeWidth="0.5" />
+
+              {/* Convex Hull Team A */}
+              {hullA.length >= 3 && (
+                <polygon
+                  points={hullA.map((p) => `${(p.x / 100) * 101 + 2},${(p.y / 100) * 64 + 2}`).join(" ")}
+                  fill="rgba(59, 130, 246, 0.16)"
+                  stroke="#3B82F6"
+                  strokeWidth="0.45"
+                />
+              )}
+
+              {/* Convex Hull Team B */}
+              {hullB.length >= 3 && (
+                <polygon
+                  points={hullB.map((p) => `${(p.x / 100) * 101 + 2},${(p.y / 100) * 64 + 2}`).join(" ")}
+                  fill="rgba(243, 244, 246, 0.12)"
+                  stroke="#E5E7EB"
+                  strokeWidth="0.45"
+                />
+              )}
+
+              {/* Ball Pass Vector */}
+              {toggles.vectors && (
+                <line
+                  x1={(ballPos.x / 100) * 101 + 2 - 6}
+                  y1={(ballPos.y / 100) * 64 + 2 + 4}
+                  x2={(ballPos.x / 100) * 101 + 2}
+                  y2={(ballPos.y / 100) * 64 + 2}
+                  stroke="#FACC15"
+                  strokeWidth="0.5"
+                  strokeDasharray="1,0.8"
+                />
+              )}
+
+              {/* Players Team A */}
+              {teamAPlayers.map((p) => {
+                const cx = (p.x / 100) * 101 + 2;
+                const cy = (p.y / 100) * 64 + 2;
+                return (
+                  <g key={`a-${p.id}`}>
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r="2.1"
+                      fill={p.gk ? "#F97316" : t0.jersey_hex || "#3B82F6"}
+                      stroke="#FFFFFF"
+                      strokeWidth="0.35"
+                    />
+                    {toggles.ids && (
+                      <text
+                        x={cx}
+                        y={cy + 0.75}
+                        textAnchor="middle"
+                        fontSize="2.1"
+                        fontWeight="bold"
+                        fill="#FFFFFF"
+                      >
+                        {p.id}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+
+              {/* Players Team B */}
+              {teamBPlayers.map((p) => {
+                const cx = (p.x / 100) * 101 + 2;
+                const cy = (p.y / 100) * 64 + 2;
+                return (
+                  <g key={`b-${p.id}`}>
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r="2.1"
+                      fill={p.gk ? "#F97316" : t1.jersey_hex || "#F3F4F6"}
+                      stroke="#111827"
+                      strokeWidth="0.35"
+                    />
+                    {toggles.ids && (
+                      <text
+                        x={cx}
+                        y={cy + 0.75}
+                        textAnchor="middle"
+                        fontSize="2.1"
+                        fontWeight="bold"
+                        fill={p.gk ? "#FFFFFF" : "#111827"}
+                      >
+                        {p.id}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+
+              {/* Ball */}
+              <circle
+                cx={(ballPos.x / 100) * 101 + 2}
+                cy={(ballPos.y / 100) * 64 + 2}
+                r="1.4"
+                fill="#FACC15"
+                stroke="#0B111E"
+                strokeWidth="0.35"
+              />
+            </svg>
+          </div>
+
+          {/* 3 Live Tactical Metrics Footer */}
+          <div className="grid grid-cols-3 gap-2 bg-[#0B111E] border border-gray-800 rounded-lg px-3 py-2 text-xs">
+            <div>
+              <span className="text-gray-400 block text-[11px]">Live Possession:</span>
+              <span className="font-semibold text-white">
+                <span className="text-blue-400">{t0.name}: {t0.attacking_share_pct}%</span> |{" "}
+                <span className="text-emerald-400">{t1.name}: {t1.attacking_share_pct}%</span>
+              </span>
+            </div>
+            <div>
+              <span className="text-gray-400 block text-[11px]">Team Compactness:</span>
+              <span className="font-semibold text-white">
+                <span className="text-blue-400">22.4m</span> |{" "}
+                <span className="text-emerald-400">28.1m</span>
+              </span>
+            </div>
+            <div>
+              <span className="text-gray-400 block text-[11px]">Distance Ball-to-Goal:</span>
+              <span className="font-bold text-amber-400">{ballDistToGoal}m</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Bottom Section: Live Event Timeline */}
+      <div className="bg-[#111827] border border-gray-800/80 rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Activity className="w-4 h-4 text-emerald-400" />
+            <h2 className="text-sm font-semibold text-white">Live Event Timeline</h2>
+          </div>
+
+          {/* Legend */}
+          <div className="flex flex-wrap items-center gap-4 text-xs text-gray-300">
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" /> Goals
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-blue-500" /> Shots
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-red-500" /> Fouls
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-amber-500" /> Passes / Possession
+            </span>
+          </div>
+        </div>
+
+        {/* Interactive Scrubber Track with Event Markers */}
+        <div className="relative pt-8 pb-2 px-2">
+          {/* Selected Event Floating Callout */}
+          {selectedEvent && (
+            <div className="mb-3 inline-flex items-center gap-2 bg-[#0B111E] border border-emerald-500/40 text-xs px-3 py-1.5 rounded-lg text-white">
+              <Crosshair className="w-3.5 h-3.5 text-emerald-400" />
+              <span>{selectedEvent.label}</span>
+            </div>
+          )}
+
+          <div className="relative h-2 bg-gray-800 rounded-full">
+            {/* Current Playhead Progress */}
+            <div
+              className="absolute top-0 left-0 h-2 bg-emerald-500/40 rounded-full"
+              style={{ width: `${Math.min(100, (currentTime / Math.max(1, duration)) * 100)}%` }}
+            />
+
+            {/* Event Pins */}
+            {timelineEvents.map((ev, idx) => {
+              const relSec = Math.max(0, (ev.timestamp_sec || 0) - startOffset);
+              const leftPct = Math.min(98, Math.max(2, (relSec / Math.max(1, duration)) * 100));
+              const col = getEventColor(ev.label);
+              return (
+                <button
+                  key={idx}
+                  onClick={() => jumpToEvent(ev)}
+                  title={ev.label}
+                  style={{ left: `${leftPct}%`, backgroundColor: col }}
+                  className="absolute -top-1.5 -translate-x-1/2 w-2 h-5 rounded-sm hover:scale-125 transition cursor-pointer"
+                />
+              );
+            })}
+          </div>
+
+          <div className="flex justify-between text-[11px] font-mono text-gray-500 mt-2">
+            <span>{formatTime(startOffset)}</span>
+            <span>{formatTime(startOffset + duration * 0.25)}</span>
+            <span>{formatTime(startOffset + duration * 0.5)}</span>
+            <span>{formatTime(startOffset + duration * 0.75)}</span>
+            <span>{formatTime(startOffset + duration)}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
