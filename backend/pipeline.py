@@ -46,6 +46,23 @@ class FFmpegVideoWriter:
         ]
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
+    def write(self, frame: np.ndarray):
+        if self.proc and self.proc.stdin:
+            if frame.shape[1] != self.even_w or frame.shape[0] != self.even_h:
+                frame = cv2.resize(frame, (self.even_w, self.even_h))
+            try:
+                self.proc.stdin.write(frame.tobytes())
+            except BrokenPipeError:
+                pass
+
+    def release(self):
+        if self.proc:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            self.proc.wait()
+            if self.proc.returncode != 0 and self.proc.stderr:
+                print("[FFmpeg Error]:", self.proc.stderr.read().decode("utf-8", errors="ignore")[:300])
+
 def get_sport_event_labels(sport: str) -> dict:
     s = sport.lower()
     if "baschet" in s or "basketball" in s:
