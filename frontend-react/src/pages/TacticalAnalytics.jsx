@@ -44,6 +44,9 @@ export default function TacticalAnalytics({ activeSessionData, onNavigate }) {
     avg_line_height_pct: 52,
     estimated_passes: 42,
     estimated_shots: 6,
+    total_distance_km: 0,
+    sprint_count: 0,
+    ppda_index: 0,
     attacking_distribution_pct: { left: 38, center: 24, right: 38 },
   };
   const t1 = stats.teams?.["1"] || {
@@ -53,12 +56,20 @@ export default function TacticalAnalytics({ activeSessionData, onNavigate }) {
     avg_line_height_pct: 48,
     estimated_passes: 35,
     estimated_shots: 4,
+    total_distance_km: 0,
+    sprint_count: 0,
+    ppda_index: 0,
     attacking_distribution_pct: { left: 45, center: 22, right: 33 },
   };
 
   const events = stats.timeline_events || [];
-  const analyzedSec = stats.video_info?.analyzed_duration_sec || 0;
+  const analyzedSec =
+    stats.video_info?.analyzed_seconds ?? stats.video_info?.analyzed_duration_sec ?? 0;
   const totalFrames = stats.video_info?.tactical_frames || 0;
+
+  const totalPasses = Math.max(1, (t0.estimated_passes || 0) + (t1.estimated_passes || 0));
+  const t0PassPct = Math.round(((t0.estimated_passes || 0) / totalPasses) * 100);
+  const t1PassPct = Math.round(((t1.estimated_passes || 0) / totalPasses) * 100);
 
   const pieData = [
     { name: t0.name, value: Number(t0.attacking_share_pct) || 50, color: "#10B981" },
@@ -348,24 +359,30 @@ export default function TacticalAnalytics({ activeSessionData, onNavigate }) {
             <span className="text-[11px] text-gray-500">Team Comparison</span>
           </div>
 
-          {/* 2 Real Metrics from Backend */}
+          {/* 2 Core Metrics from Backend */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="bg-[#0B111E] border border-gray-800 rounded-xl p-3.5 space-y-2">
               <div className="text-xs text-gray-400">Estimated Passes</div>
               <div className="space-y-1.5 text-xs">
                 <div className="flex justify-between">
-                  <span className="text-gray-300">{t0.name}</span>
+                  <span className="text-gray-300 truncate max-w-[130px]">{t0.name}</span>
                   <span className="font-bold text-white">{t0.estimated_passes ?? 0}</span>
                 </div>
                 <div className="w-full h-1.5 bg-gray-800 rounded-full overflow-hidden">
-                  <div className="bg-emerald-500 h-1.5 rounded-full" style={{ width: "68%" }} />
+                  <div
+                    className="bg-emerald-500 h-1.5 rounded-full"
+                    style={{ width: `${Math.max(8, t0PassPct)}%` }}
+                  />
                 </div>
                 <div className="flex justify-between pt-1">
-                  <span className="text-gray-300">{t1.name}</span>
+                  <span className="text-gray-300 truncate max-w-[130px]">{t1.name}</span>
                   <span className="font-bold text-white">{t1.estimated_passes ?? 0}</span>
                 </div>
                 <div className="w-full h-1.5 bg-gray-800 rounded-full overflow-hidden">
-                  <div className="bg-blue-500 h-1.5 rounded-full" style={{ width: "54%" }} />
+                  <div
+                    className="bg-blue-500 h-1.5 rounded-full"
+                    style={{ width: `${Math.max(8, t1PassPct)}%` }}
+                  />
                 </div>
               </div>
             </div>
@@ -374,7 +391,7 @@ export default function TacticalAnalytics({ activeSessionData, onNavigate }) {
               <div className="text-xs text-gray-400">Estimated Shots &amp; Line Height</div>
               <div className="space-y-1.5 text-xs">
                 <div className="flex justify-between">
-                  <span className="text-gray-300">{t0.name}</span>
+                  <span className="text-gray-300 truncate max-w-[115px]">{t0.name}</span>
                   <span className="font-bold text-white">
                     {t0.estimated_shots ?? 0} shots ({t0.avg_line_height_pct ?? 50}%)
                   </span>
@@ -386,7 +403,7 @@ export default function TacticalAnalytics({ activeSessionData, onNavigate }) {
                   />
                 </div>
                 <div className="flex justify-between pt-1">
-                  <span className="text-gray-300">{t1.name}</span>
+                  <span className="text-gray-300 truncate max-w-[115px]">{t1.name}</span>
                   <span className="font-bold text-white">
                     {t1.estimated_shots ?? 0} shots ({t1.avg_line_height_pct ?? 50}%)
                   </span>
@@ -401,23 +418,27 @@ export default function TacticalAnalytics({ activeSessionData, onNavigate }) {
             </div>
           </div>
 
-          {/* 3 Advanced Physical Metrics (Placeholder pregătit pentru extensia de viteză/distanță în metri) */}
+          {/* 3 Advanced Physical Metrics (Connected to 2D Homography Telemetry) */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="bg-[#0B111E] border border-gray-800/80 rounded-xl p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] text-gray-400">Distance Covered</span>
-                <span className="text-[9px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-400">
-                  Faza 2
+                <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                  2D Live
                 </span>
               </div>
               <div className="text-xs space-y-1">
                 <div className="flex justify-between text-gray-300">
-                  <span>Team A</span>
-                  <span className="font-bold text-emerald-400">— km</span>
+                  <span className="truncate max-w-[75px]">{t0.name}</span>
+                  <span className="font-bold text-emerald-400">
+                    {t0.total_distance_km ?? "—"} km
+                  </span>
                 </div>
                 <div className="flex justify-between text-gray-300">
-                  <span>Team B</span>
-                  <span className="font-bold text-blue-400">— km</span>
+                  <span className="truncate max-w-[75px]">{t1.name}</span>
+                  <span className="font-bold text-blue-400">
+                    {t1.total_distance_km ?? "—"} km
+                  </span>
                 </div>
               </div>
             </div>
@@ -425,37 +446,45 @@ export default function TacticalAnalytics({ activeSessionData, onNavigate }) {
             <div className="bg-[#0B111E] border border-gray-800/80 rounded-xl p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] text-gray-400">PPDA Index</span>
-                <span className="text-[9px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-400">
-                  Faza 2
+                <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                  Pressing
                 </span>
               </div>
               <div className="text-xs space-y-1">
                 <div className="flex justify-between text-gray-300">
-                  <span>Team A</span>
-                  <span className="font-bold text-emerald-400">—</span>
+                  <span className="truncate max-w-[75px]">{t0.name}</span>
+                  <span className="font-bold text-emerald-400">
+                    {t0.ppda_index ?? "—"}
+                  </span>
                 </div>
                 <div className="flex justify-between text-gray-300">
-                  <span>Team B</span>
-                  <span className="font-bold text-blue-400">—</span>
+                  <span className="truncate max-w-[75px]">{t1.name}</span>
+                  <span className="font-bold text-blue-400">
+                    {t1.ppda_index ?? "—"}
+                  </span>
                 </div>
               </div>
             </div>
 
             <div className="bg-[#0B111E] border border-gray-800/80 rounded-xl p-3 space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] text-gray-400">Sprints (&gt;25 km/h)</span>
-                <span className="text-[9px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-400">
-                  Faza 2
+                <span className="text-[11px] text-gray-400">Sprints (&gt;24 km/h)</span>
+                <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                  2D Live
                 </span>
               </div>
               <div className="text-xs space-y-1">
                 <div className="flex justify-between text-gray-300">
-                  <span>Team A</span>
-                  <span className="font-bold text-emerald-400">—</span>
+                  <span className="truncate max-w-[75px]">{t0.name}</span>
+                  <span className="font-bold text-emerald-400">
+                    {t0.sprint_count ?? 0}
+                  </span>
                 </div>
                 <div className="flex justify-between text-gray-300">
-                  <span>Team B</span>
-                  <span className="font-bold text-blue-400">—</span>
+                  <span className="truncate max-w-[75px]">{t1.name}</span>
+                  <span className="font-bold text-blue-400">
+                    {t1.sprint_count ?? 0}
+                  </span>
                 </div>
               </div>
             </div>

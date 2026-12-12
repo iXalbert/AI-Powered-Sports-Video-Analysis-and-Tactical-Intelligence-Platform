@@ -16,6 +16,7 @@ from backend.analytics import generate_visual_analytics, extract_10s_clip
 from backend.llm_service import generate_tactical_report
 from backend.youtube_service import download_youtube_video
 from backend.benchmark import run_full_benchmark, evaluate_events_against_ground_truth, BENCHMARK_DIR
+from backend.llm_service import generate_tactical_report, answer_tactical_question
 
 load_dotenv()
 
@@ -512,3 +513,27 @@ def evaluate_ground_truth_endpoint(
         tolerance_sec=tolerance_sec
     )
     return metrics
+
+@app.post("/api/chat/{session_id}")
+def chat_with_match(session_id: str, question: str = Form(...)):
+    result_file = os.path.join(STORAGE_DIR, session_id, "final_result.json")
+    if not os.path.exists(result_file):
+        raise HTTPException(status_code=404, detail="Sesiunea nu a fost găsită.")
+    with open(result_file, "r") as f:
+        data = json.load(f)
+    answer = answer_tactical_question(question, data["stats"], data.get("tactical_report"))
+    return {"answer": answer}
+
+
+@app.get("/api/tracking/{session_id}")
+def get_session_tracking_frames(session_id: str):
+    meta_file = os.path.join(STORAGE_DIR, session_id, "tracking_data.json")
+    if not os.path.exists(meta_file):
+        raise HTTPException(status_code=404, detail="Telemetria 2D nu a fost găsită.")
+    with open(meta_file, "r") as f:
+        data = json.load(f)
+    return {
+        "video_info": data.get("video_info", {}),
+        "teams": data.get("teams", {}),
+        "frames": data.get("frames", [])
+    }

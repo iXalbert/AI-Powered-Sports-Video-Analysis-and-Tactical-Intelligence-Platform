@@ -49,6 +49,8 @@ export default function App() {
   const [sessions, setSessions] = useState([]);
   const [activeSessionData, setActiveSessionData] = useState(null);
   const [calibrationConfig, setCalibrationConfig] = useState({ auto_homography: true });
+  const [sharedFile, setSharedFile] = useState(null);
+  const [sharedFileId, setSharedFileId] = useState("");
   const [apiInput, setApiInput] = useState(getApiUrl());
   const [showApiModal, setShowApiModal] = useState(false);
 
@@ -273,13 +275,20 @@ export default function App() {
               onAnalysisComplete={handleAnalysisComplete}
               onNavigate={setActivePage}
               backendOnline={backendOnline}
+              calibrationConfig={calibrationConfig}
+              sharedFile={sharedFile}
+              setSharedFile={setSharedFile}
+              sharedFileId={sharedFileId}
+              setSharedFileId={setSharedFileId}
             />
           )}
 
           {activePage === "calibration" && (
             <PitchCalibration
               activeSessionData={activeSessionData}
-              uploadedFileId=""
+              sharedFile={sharedFile}
+              uploadedFileId={sharedFileId}
+              setUploadedFileId={setSharedFileId}
               calibrationConfig={calibrationConfig}
               onSaveCalibration={setCalibrationConfig}
               onSessionUpdated={setActiveSessionData}

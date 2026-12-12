@@ -20,37 +20,46 @@ import {
   ResponsiveContainer,
   CartesianGrid,
 } from "recharts";
-import { previewFrameApi, swapTeamsApi } from "../api";
+import { previewFrameApi, swapTeamsApi, uploadVideoChunked } from "../api";
 
-const PITCH_PRESETS = [
+const PITCH_REGION_PRESETS = [
   {
     id: "full",
-    label: "Standard Full Pitch (105m x 68m — X: 0% → 100%)",
+    label: "Tot terenul (X: 0% → 100%, Y: 0% → 100%) — Baschet / Handbal / Tenis / Volei / Hochei",
     coords: { dst_x0: 0.0, dst_x1: 1.0, dst_y0: 0.0, dst_y1: 1.0 },
   },
   {
     id: "box_left",
-    label: "Careu 16m Stânga FIFA (X: 0% → 15.7% — extrapolează TOT terenul)",
+    label: "Careul de 16m Stânga FIFA (X: 0% → 15.7%, Y: 20.3% → 79.6%) — extrapolează TOT terenul!",
     coords: { dst_x0: 0.0, dst_x1: 0.1571, dst_y0: 0.2035, dst_y1: 0.7965 },
   },
   {
     id: "box_right",
-    label: "Careu 16m Dreapta FIFA (X: 84.3% → 100% — extrapolează TOT terenul)",
+    label: "Careul de 16m Dreapta FIFA (X: 84.3% → 100%, Y: 20.3% → 79.6%) — extrapolează TOT terenul!",
     coords: { dst_x0: 0.8429, dst_x1: 1.0, dst_y0: 0.2035, dst_y1: 0.7965 },
   },
   {
     id: "half_left",
-    label: "Jumătatea Stângă a Terenului (X: 0% → 50%)",
+    label: "Jumătatea Stângă a Terenului (X: 0% → 50%, Y: 0% → 100%) — Fotbal / Rugby",
     coords: { dst_x0: 0.0, dst_x1: 0.5, dst_y0: 0.0, dst_y1: 1.0 },
   },
   {
     id: "half_right",
-    label: "Jumătatea Dreaptă a Terenului (X: 50% → 100%)",
+    label: "Jumătatea Dreaptă a Terenului (X: 50% → 100%, Y: 0% → 100%) — Fotbal / Rugby",
     coords: { dst_x0: 0.5, dst_x1: 1.0, dst_y0: 0.0, dst_y1: 1.0 },
+  },
+  {
+    id: "paint_left",
+    label: "Căciula / Paint Stânga FIBA (X: 0% → 20.7%, Y: 33.7% → 66.3%) — Baschet",
+    coords: { dst_x0: 0.0, dst_x1: 0.207, dst_y0: 0.337, dst_y1: 0.663 },
+  },
+  {
+    id: "paint_right",
+    label: "Căciula / Paint Dreapta FIBA (X: 79.3% → 100%, Y: 33.7% → 66.3%) — Baschet",
+    coords: { dst_x0: 0.793, dst_x1: 1.0, dst_y0: 0.337, dst_y1: 0.663 },
   },
 ];
 
-// Date demonstrative CIELAB K-Means (se actualizează cu culorile echipelor din sesiunea activă)
 function buildClusterPoints(hexA, hexB) {
   const pts = [];
   for (let i = 0; i < 18; i++) {
@@ -83,41 +92,47 @@ function buildClusterPoints(hexA, hexB) {
 
 export default function PitchCalibration({
   activeSessionData,
+  sharedFile,
   uploadedFileId,
+  setUploadedFileId,
   calibrationConfig,
   onSaveCalibration,
   onSessionUpdated,
   onNavigate,
 }) {
+  const [autoMode, setAutoMode] = useState(
+    calibrationConfig?.auto_homography !== false
+  );
   const [calibSec, setCalibSec] = useState(calibrationConfig?.calib_sec || 0);
   const [previewImg, setPreviewImg] = useState(null);
   const [loadingFrame, setLoadingFrame] = useState(false);
   const [frameError, setFrameError] = useState("");
 
-  // 4 puncte (în procente 0..100 față de imagine)
   const [points, setPoints] = useState(
     calibrationConfig?.points || [
-      { id: "P1", label: "P1 (Corner / Top-Left)", x: 18, y: 24 },
-      { id: "P2", label: "P2 (Top-Right)", x: 82, y: 24 },
-      { id: "P3", label: "P3 (Bottom-Right)", x: 96, y: 90 },
-      { id: "P4", label: "P4 (Bottom-Left)", x: 4, y: 90 },
+      { id: "P1", label: "1: Stânga-Sus", x: 18, y: 22 },
+      { id: "P2", label: "2: Dreapta-Sus", x: 82, y: 22 },
+      { id: "P3", label: "3: Dreapta-Jos", x: 98, y: 94 },
+      { id: "P4", label: "4: Stânga-Jos", x: 2, y: 94 },
     ]
   );
   const [nextPointIdx, setNextPointIdx] = useState(0);
   const [showMesh, setShowMesh] = useState(true);
   const [zoomActive, setZoomActive] = useState(false);
-  const [filterNonTactical, setFilterNonTactical] = useState(true);
-  const [selectedPreset, setSelectedPreset] = useState(PITCH_PRESETS[0].id);
+  const [trackCameraMotion, setTrackCameraMotion] = useState(
+    calibrationConfig?.track_camera_motion ?? true
+  );
+  const [selectedPreset, setSelectedPreset] = useState(PITCH_REGION_PRESETS[0].id);
   const [swapping, setSwapping] = useState(false);
 
   const imgContainerRef = useRef(null);
 
   const t0 = activeSessionData?.stats?.teams?.["0"] || {
-    name: "Team 1 (BAR)",
+    name: "Team 1",
     jersey_hex: "#154284",
   };
   const t1 = activeSessionData?.stats?.teams?.["1"] || {
-    name: "Team 2 (RMA)",
+    name: "Team 2",
     jersey_hex: "#FFFFFF",
   };
   const sb = activeSessionData?.stats?.scoreboard_detected;
@@ -129,18 +144,26 @@ export default function PitchCalibration({
     setLoadingFrame(true);
     setFrameError("");
     try {
+      let currentFileId = uploadedFileId;
+      if (!currentFileId && sharedFile) {
+        currentFileId = await uploadVideoChunked(sharedFile, () => {});
+        if (setUploadedFileId) {
+          setUploadedFileId(currentFileId);
+        }
+      }
       const res = await previewFrameApi({
         sec: calibSec,
-        fileId: uploadedFileId || "",
+        fileId: currentFileId || "",
       });
       if (res.image_b64) {
         setPreviewImg(`data:image/jpeg;base64,${res.image_b64}`);
       } else {
         setFrameError(
-          res.error || "Încarcă mai întâi un clip în Dashboard & Ingest pentru a extrage un cadru."
+          res.error ||
+            "Încarcă mai întâi un clip în Dashboard & Ingest pentru a extrage un cadru."
         );
       }
-    } catch (e) {
+    } catch {
       setFrameError("Backend offline sau niciun videoclip încărcat.");
     } finally {
       setLoadingFrame(false);
@@ -149,9 +172,16 @@ export default function PitchCalibration({
 
   const handleImageClick = (e) => {
     if (!imgContainerRef.current) return;
+    setAutoMode(false);
     const rect = imgContainerRef.current.getBoundingClientRect();
-    const xPct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
-    const yPct = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
+    const xPct = Math.max(
+      0,
+      Math.min(100, ((e.clientX - rect.left) / rect.width) * 100)
+    );
+    const yPct = Math.max(
+      0,
+      Math.min(100, ((e.clientY - rect.top) / rect.height) * 100)
+    );
 
     const updated = [...points];
     updated[nextPointIdx] = {
@@ -182,62 +212,86 @@ export default function PitchCalibration({
   };
 
   const handleApplyAndContinue = () => {
-    const presetObj = PITCH_PRESETS.find((p) => p.id === selectedPreset) || PITCH_PRESETS[0];
-    const cfg = {
-      auto_homography: false,
-      points,
-      tl_x: points[0].x,
-      tl_y: points[0].y,
-      tr_x: points[1].x,
-      tr_y: points[1].y,
-      br_x: points[2].x,
-      br_y: points[2].y,
-      bl_x: points[3].x,
-      bl_y: points[3].y,
-      ...presetObj.coords,
-      track_camera_motion: true,
-      calib_sec: calibSec,
-    };
-    onSaveCalibration(cfg);
+    if (autoMode) {
+      onSaveCalibration({ auto_homography: true });
+    } else {
+      const presetObj =
+        PITCH_REGION_PRESETS.find((p) => p.id === selectedPreset) ||
+        PITCH_REGION_PRESETS[0];
+      onSaveCalibration({
+        auto_homography: false,
+        points,
+        tl_x: points[0].x,
+        tl_y: points[0].y,
+        tr_x: points[1].x,
+        tr_y: points[1].y,
+        br_x: points[2].x,
+        br_y: points[2].y,
+        bl_x: points[3].x,
+        bl_y: points[3].y,
+        ...presetObj.coords,
+        track_camera_motion: trackCameraMotion,
+        calib_sec: calibSec,
+      });
+    }
     onNavigate(activeSessionData ? "radar" : "dashboard");
   };
 
   const clusterData = buildClusterPoints(color1, color2);
 
   return (
-    <div className="space-y-5">
-      {/* Top Breadcrumb & Action Bar */}
+    <div className="space-y-4">
+      {/* Top Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="text-xs text-gray-400">
-            Analysis Pipeline &gt; Calibration &amp; Alignment
-          </div>
-          <h1 className="text-xl font-bold text-white mt-0.5">
+          <h1 className="text-xl font-bold text-white">
             Pitch Calibration, Camera Alignment &amp; Team Clustering
           </h1>
+          <p className="text-xs text-gray-400">
+            Alege modul Automat AI sau Calibrare Exactă în 4 Puncte + Bidirectional Optical Flow.
+          </p>
         </div>
 
         <div className="flex items-center gap-3">
-          <span className="px-3 py-1.5 rounded-lg bg-[#111827] border border-gray-800 text-xs text-gray-300">
-            Step 2 of 6: Calibration &amp; Team Clustering
-          </span>
+          <div className="flex bg-[#111827] p-1 rounded-lg border border-gray-800 text-xs">
+            <button
+              type="button"
+              onClick={() => setAutoMode(true)}
+              className={`px-3 py-1.5 rounded-md font-medium cursor-pointer ${
+                autoMode ? "bg-emerald-500 text-gray-950 font-semibold" : "text-gray-400"
+              }`}
+            >
+              🤖 Automată (AI Keypoints)
+            </button>
+            <button
+              type="button"
+              onClick={() => setAutoMode(false)}
+              className={`px-3 py-1.5 rounded-md font-medium cursor-pointer ${
+                !autoMode ? "bg-emerald-500 text-gray-950 font-semibold" : "text-gray-400"
+              }`}
+            >
+              🎯 4 Puncte + Optical Flow
+            </button>
+          </div>
+
           <button
+            type="button"
             onClick={handleApplyAndContinue}
             className="bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-semibold px-4 py-2 rounded-lg text-xs transition cursor-pointer"
           >
-            Apply Calibration &amp; Continue
+            Salvează Calibrarea &amp; Continuă
           </button>
         </div>
       </div>
 
       {/* Main Split Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left 7 Cols: Interactive Pitch Homography & Scoreboard OCR */}
-        <div className="lg:col-span-7 space-y-5">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Left 7 Cols */}
+        <div className="lg:col-span-7 space-y-4">
           <div className="bg-[#111827] border border-gray-800/80 rounded-xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-white">
-                Interactive Pitch Homography &amp; Camera Alignment
+                Interactive Pitch Homography (Click pe colțurile reperului)
               </h2>
               <div className="flex items-center gap-2">
                 <input
@@ -250,6 +304,7 @@ export default function PitchCalibration({
                   title="Secunda cadrului"
                 />
                 <button
+                  type="button"
                   onClick={handleLoadFrame}
                   disabled={loadingFrame}
                   className="flex items-center gap-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-400 px-3 py-1 rounded-md text-xs font-medium cursor-pointer"
@@ -266,7 +321,6 @@ export default function PitchCalibration({
               </div>
             )}
 
-            {/* Interactive Canvas Area */}
             <div
               ref={imgContainerRef}
               onClick={handleImageClick}
@@ -274,7 +328,6 @@ export default function PitchCalibration({
                 zoomActive ? "scale-[1.03] transition-transform" : ""
               }`}
             >
-              {/* Background Image or Tactical Pitch Reference */}
               {previewImg ? (
                 <img
                   src={previewImg}
@@ -285,26 +338,17 @@ export default function PitchCalibration({
                 <div className="w-full h-full bg-gradient-to-br from-[#0f291e] via-[#123526] to-[#0b1f17] flex flex-col items-center justify-center text-center p-6">
                   <Crosshair className="w-8 h-8 text-emerald-400/70 mb-2" />
                   <p className="text-xs text-gray-300 font-medium">
-                    Apasă „Extrage Cadru” (după ce ai urcat un clip în Dashboard) sau dă click direct aici pentru a poziționa P1 → P4
+                    Apasă „Extrage Cadru” (după ce ai urcat un clip în Dashboard) sau dă click direct aici pentru a poziționa punctele 1 → 4
                   </p>
                   <p className="text-[11px] text-gray-500 mt-1">
-                    Următorul punct la click: <span className="text-emerald-400 font-bold">{points[nextPointIdx].id}</span>
+                    Următorul punct la click:{" "}
+                    <span className="text-emerald-400 font-bold">
+                      {points[nextPointIdx].label}
+                    </span>
                   </p>
                 </div>
               )}
 
-              {/* Top-left Floating Badge */}
-              <div className="absolute top-3 left-3 bg-[#0B111E]/90 backdrop-blur border border-gray-700/80 rounded-lg px-3 py-1.5 text-xs">
-                <div className="flex items-center gap-1.5 text-emerald-400 font-semibold">
-                  <Crosshair className="w-3.5 h-3.5" />
-                  <span>Corner marking (Click pe teren)</span>
-                </div>
-                <div className="text-[10px] text-gray-400">
-                  Selected: 4/4 Points • Next click: <strong className="text-white">{points[nextPointIdx].id}</strong>
-                </div>
-              </div>
-
-              {/* SVG Polygon & Homography Mesh Overlay */}
               <svg
                 viewBox="0 0 100 100"
                 preserveAspectRatio="none"
@@ -318,7 +362,6 @@ export default function PitchCalibration({
                 />
                 {showMesh && (
                   <>
-                    {/* Linia mediană a poligonului */}
                     <line
                       x1={(points[0].x + points[1].x) / 2}
                       y1={(points[0].y + points[1].y) / 2}
@@ -341,7 +384,6 @@ export default function PitchCalibration({
                 )}
               </svg>
 
-              {/* Draggable/Clickable Corner Markers */}
               {points.map((pt, idx) => (
                 <div
                   key={pt.id}
@@ -360,27 +402,24 @@ export default function PitchCalibration({
               ))}
             </div>
 
-            {/* Bottom Canvas Controls */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
                   onClick={() => setZoomActive(!zoomActive)}
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border cursor-pointer ${
-                    zoomActive
-                      ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-400"
-                      : "bg-[#0B111E] border-gray-800 text-gray-300"
-                  }`}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0B111E] border border-gray-800 text-gray-300 cursor-pointer"
                 >
                   <ZoomIn className="w-3.5 h-3.5" />
-                  <span>Zoom Lens 1.5x</span>
+                  <span>Zoom 1.5x</span>
                 </button>
                 <button
+                  type="button"
                   onClick={() => {
                     setPoints([
-                      { id: "P1", label: "P1 (Corner / Top-Left)", x: 18, y: 24 },
-                      { id: "P2", label: "P2 (Top-Right)", x: 82, y: 24 },
-                      { id: "P3", label: "P3 (Bottom-Right)", x: 96, y: 90 },
-                      { id: "P4", label: "P4 (Bottom-Left)", x: 4, y: 90 },
+                      { id: "P1", label: "1: Stânga-Sus", x: 18, y: 22 },
+                      { id: "P2", label: "2: Dreapta-Sus", x: 82, y: 22 },
+                      { id: "P3", label: "3: Dreapta-Jos", x: 98, y: 94 },
+                      { id: "P4", label: "4: Stânga-Jos", x: 2, y: 94 },
                     ]);
                     setNextPointIdx(0);
                   }}
@@ -392,189 +431,54 @@ export default function PitchCalibration({
               </div>
 
               <button
+                type="button"
                 onClick={() => setShowMesh(!showMesh)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border cursor-pointer ${
-                  showMesh
-                    ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-400"
-                    : "bg-[#0B111E] border-gray-800 text-gray-400"
-                }`}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0B111E] border border-gray-800 text-emerald-400 cursor-pointer"
               >
                 <Grid className="w-3.5 h-3.5" />
-                <span>Toggle Homography Mesh</span>
+                <span>Toggle Mesh</span>
               </button>
             </div>
           </div>
 
-          {/* Scoreboard OCR Extraction Card */}
-          <div className="bg-[#111827] border border-gray-800/80 rounded-xl p-4">
-            <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Tv className="w-4 h-4 text-emerald-400" />
-                <span>Scoreboard OCR Extraction</span>
-              </div>
-              <span className="text-[11px] text-gray-500">
-                {sb ? `Sursă: ${sb.source}` : "Detectare automată din broadcast"}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-4 bg-[#0B111E] border border-gray-800 rounded-lg p-3">
+          {/* Scoreboard OCR Card */}
+          <div className="bg-[#111827] border border-gray-800/80 rounded-xl p-3.5 flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <Tv className="w-4 h-4 text-emerald-400" />
               <div>
-                <div className="text-sm font-bold text-white">
+                <div className="text-xs font-bold text-white">
                   {sb
-                    ? `${sb.team_0_abbr} vs ${sb.team_1_abbr}`
+                    ? `Tabelă Scor OCR (${sb.source}): ${sb.team_0_abbr} vs ${sb.team_1_abbr}`
                     : `${t0.name} vs ${t1.name}`}
                 </div>
-                <div className="text-xs text-gray-400 mt-0.5">
-                  {sb
-                    ? "Abrevieri extrase automat din tabela TV"
-                    : "Se va popula automat la rularea analizei"}
-                </div>
-              </div>
-
-              <div className="flex items-center gap-4 text-xs">
-                <div>
-                  <span className="text-gray-400 block mb-1">Team 1</span>
-                  <span
-                    className="px-2.5 py-1 rounded font-mono font-semibold text-white border border-white/20"
-                    style={{ backgroundColor: color1 }}
-                  >
-                    {color1.toUpperCase()}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-gray-400 block mb-1">Team 2</span>
-                  <span
-                    className="px-2.5 py-1 rounded font-mono font-semibold text-gray-900 border border-gray-600"
-                    style={{ backgroundColor: color2 }}
-                  >
-                    {color2.toUpperCase()}
-                  </span>
+                <div className="text-[11px] text-gray-400">
+                  Abrevierile și culorile se extrag automat din tabela TV
                 </div>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Right 5 Cols: CIELAB K-Means Clustering & Perspective Config */}
-        <div className="lg:col-span-5 space-y-5">
-          {/* K-Means Team Color Clustering */}
-          <div className="bg-[#111827] border border-gray-800/80 rounded-xl p-4 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-white">
-                CIELAB K-Means Team Color Clustering
-              </h2>
-              <span className="text-[11px] text-emerald-400">3 Clustere Active</span>
-            </div>
-
-            <div className="h-44 w-full bg-[#0B111E] rounded-lg p-2 border border-gray-800">
-              <ResponsiveContainer width="100%" height="100%">
-                <ScatterChart margin={{ top: 10, right: 10, bottom: 10, left: -20 }}>
-                  <CartesianGrid stroke="#1F2937" strokeDasharray="3 3" />
-                  <XAxis type="number" dataKey="x" domain={[0, 100]} tick={{ fontSize: 10, fill: "#6B7280" }} />
-                  <YAxis type="number" dataKey="y" domain={[0, 100]} tick={{ fontSize: 10, fill: "#6B7280" }} />
-                  <ZAxis type="number" dataKey="z" range={[35, 65]} />
-                  <Tooltip
-                    cursor={{ strokeDasharray: "3 3" }}
-                    contentStyle={{ backgroundColor: "#111827", borderColor: "#374151", fontSize: "12px" }}
-                  />
-                  <Scatter
-                    name="Team 1"
-                    data={clusterData.filter((d) => d.team === "Team 1")}
-                    fill={color1}
-                  />
-                  <Scatter
-                    name="Team 2"
-                    data={clusterData.filter((d) => d.team === "Team 2")}
-                    fill={color2}
-                  />
-                  <Scatter
-                    name="GK / Referee"
-                    data={clusterData.filter((d) => d.team === "GK / Referee")}
-                    fill="#EAB308"
-                  />
-                </ScatterChart>
-              </ResponsiveContainer>
-            </div>
-
-            {/* Kit Cards */}
-            <div className="grid grid-cols-3 gap-2.5 text-xs">
-              <div className="bg-[#0B111E] border border-gray-800 rounded-lg p-2.5 space-y-2">
-                <div className="font-semibold text-white truncate">{t0.name}</div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="color"
-                    value={color1}
-                    onChange={(e) => setColor1(e.target.value)}
-                    className="w-7 h-7 rounded cursor-pointer bg-transparent border-0"
-                  />
-                  <span className="font-mono text-[11px] text-gray-400">{color1}</span>
-                </div>
-              </div>
-
-              <div className="bg-[#0B111E] border border-gray-800 rounded-lg p-2.5 space-y-2">
-                <div className="font-semibold text-white truncate">{t1.name}</div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="color"
-                    value={color2}
-                    onChange={(e) => setColor2(e.target.value)}
-                    className="w-7 h-7 rounded cursor-pointer bg-transparent border-0"
-                  />
-                  <span className="font-mono text-[11px] text-gray-400">{color2}</span>
-                </div>
-              </div>
-
-              <div className="bg-[#0B111E] border border-gray-800 rounded-lg p-2.5 space-y-2">
-                <div className="font-semibold text-gray-300 truncate">GK / Referees</div>
-                <div className="flex items-center gap-1.5 pt-1">
-                  <span className="w-5 h-5 rounded bg-yellow-400 inline-block" />
-                  <span className="w-5 h-5 rounded bg-gray-900 border border-gray-700 inline-block" />
-                </div>
-              </div>
-            </div>
-
-            <button
-              onClick={handleSwapTeams}
-              disabled={swapping}
-              className="w-full flex items-center justify-center gap-2 bg-[#0B111E] hover:bg-gray-800 border border-gray-700 text-xs font-medium text-gray-200 py-2 rounded-lg transition cursor-pointer"
-            >
-              <ArrowLeftRight className="w-3.5 h-3.5 text-emerald-400" />
-              <span>{swapping ? "Se inversează echipele în video..." : "Swap / Edit kit colors"}</span>
-            </button>
-          </div>
-
-          {/* Camera Filtering & Perspective Config */}
-          <div className="bg-[#111827] border border-gray-800/80 rounded-xl p-4 space-y-3.5">
+        {/* Right 5 Cols */}
+        <div className="lg:col-span-5 space-y-4">
+          <div className="bg-[#111827] border border-gray-800/80 rounded-xl p-4 space-y-3">
             <h2 className="text-sm font-semibold text-white">
-              Camera Filtering &amp; Perspective Config
+              🗺️ Reper Teren (FIFA / FIBA / Multi-Sport) &amp; Optical Flow
             </h2>
 
-            <div className="flex items-center justify-between text-xs bg-[#0B111E] border border-gray-800 px-3 py-2 rounded-lg">
-              <span className="text-gray-400">Tactical Camera View:</span>
-              <span className="text-emerald-400 font-semibold flex items-center gap-1">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                Confirmed (94.2% confidence)
-              </span>
-            </div>
-
-            <label className="flex items-center gap-2.5 text-xs text-gray-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={filterNonTactical}
-                onChange={(e) => setFilterNonTactical(e.target.checked)}
-                className="accent-emerald-500 rounded"
-              />
-              <span>Filter non-tactical frames (close-ups, replays)</span>
-            </label>
-
             <div>
-              <label className="text-xs text-gray-400 block mb-1">Pitch Template Type</label>
+              <label className="text-xs text-gray-400 block mb-1">
+                Ce reper exact reprezintă cele 4 puncte selectate?
+              </label>
               <select
                 value={selectedPreset}
-                onChange={(e) => setSelectedPreset(e.target.value)}
+                onChange={(e) => {
+                  setSelectedPreset(e.target.value);
+                  setAutoMode(false);
+                }}
                 className="w-full bg-[#0B111E] border border-gray-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
               >
-                {PITCH_PRESETS.map((p) => (
+                {PITCH_REGION_PRESETS.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.label}
                   </option>
@@ -582,24 +486,55 @@ export default function PitchCalibration({
               </select>
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5 pt-1">
-              <button
-                onClick={() => {
-                  onSaveCalibration({ auto_homography: true });
-                  onNavigate(activeSessionData ? "radar" : "dashboard");
-                }}
-                className="bg-[#0B111E] hover:bg-gray-800 border border-gray-700 text-xs font-medium text-gray-200 py-2.5 rounded-lg cursor-pointer"
-              >
-                Auto-detect Pitch Lines
-              </button>
-              <button
-                onClick={handleApplyAndContinue}
-                className="bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-bold text-xs py-2.5 rounded-lg flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Generate 2D Radar</span>
-              </button>
+            <label className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer bg-[#0B111E] border border-gray-800 p-2.5 rounded-lg">
+              <input
+                type="checkbox"
+                checked={trackCameraMotion}
+                onChange={(e) => setTrackCameraMotion(e.target.checked)}
+                className="accent-emerald-500 rounded"
+              />
+              <span>
+                🎥 Urmărește automat mișcarea camerei TV înainte și înapoi (Bidirectional Optical Flow)
+              </span>
+            </label>
+          </div>
+
+          {/* CIELAB K-Means */}
+          <div className="bg-[#111827] border border-gray-800/80 rounded-xl p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">
+                CIELAB K-Means Team Color Clustering
+              </h2>
+              <span className="text-[11px] text-emerald-400">Auto-masking teren</span>
             </div>
+
+            <div className="h-36 w-full bg-[#0B111E] rounded-lg p-2 border border-gray-800">
+              <ResponsiveContainer width="100%" height="100%">
+                <ScatterChart margin={{ top: 5, right: 10, bottom: 5, left: -25 }}>
+                  <CartesianGrid stroke="#1F2937" strokeDasharray="3 3" />
+                  <XAxis type="number" dataKey="x" domain={[0, 100]} tick={{ fontSize: 10, fill: "#6B7280" }} />
+                  <YAxis type="number" dataKey="y" domain={[0, 100]} tick={{ fontSize: 10, fill: "#6B7280" }} />
+                  <ZAxis type="number" dataKey="z" range={[30, 55]} />
+                  <Scatter name="Team 1" data={clusterData.filter((d) => d.team === "Team 1")} fill={color1} />
+                  <Scatter name="Team 2" data={clusterData.filter((d) => d.team === "Team 2")} fill={color2} />
+                  <Scatter name="GK / Referee" data={clusterData.filter((d) => d.team === "GK / Referee")} fill="#EAB308" />
+                </ScatterChart>
+              </ResponsiveContainer>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleSwapTeams}
+              disabled={swapping}
+              className="w-full flex items-center justify-center gap-2 bg-[#0B111E] hover:bg-gray-800 border border-gray-700 text-xs font-medium text-gray-200 py-2 rounded-lg transition cursor-pointer"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5 text-emerald-400" />
+              <span>
+                {swapping
+                  ? "Se inversează echipele în video..."
+                  : "🔄 Inversează Echipele (inclusiv în Video)"}
+              </span>
+            </button>
           </div>
         </div>
       </div>
