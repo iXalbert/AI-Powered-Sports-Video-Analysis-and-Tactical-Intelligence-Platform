@@ -82,7 +82,7 @@ def generate_tactical_report(
                         pass
 
         response = client.models.generate_content(
-            model="gemini-3.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=contents,
             config={"response_mime_type": "application/json"}
         )
@@ -95,6 +95,7 @@ def generate_tactical_report(
     except Exception as e:
         print(f"⚠️ Gemini API indisponibil ({e}), se folosește raportul tactic determinist.")
         return _build_deterministic_fallback_report(stats)
+
 
 def answer_tactical_question(question: str, stats: dict, report: dict | None = None) -> str:
     api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
@@ -124,7 +125,7 @@ def answer_tactical_question(question: str, stats: dict, report: dict | None = N
             f"Întrebarea utilizatorului: {question}"
         )
         res = client.models.generate_content(
-            model="gemini-3.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=[prompt]
         )
         return res.text.strip()
