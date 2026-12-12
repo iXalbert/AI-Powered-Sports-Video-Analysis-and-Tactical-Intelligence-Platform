@@ -1,80 +1,107 @@
+const DEFAULT_API_URL = "http://127.0.0.1:8000";
+
 export function getApiUrl() {
-  return localStorage.getItem("TACTICAL_API_URL") || "http://127.0.0.1:8000";
+  return (localStorage.getItem("tacticai_api_url") || DEFAULT_API_URL).replace(/\/+$/, "");
 }
 
 export function setApiUrl(url) {
-  const clean = url.trim().replace(/\/+$/, "");
-  localStorage.setItem("TACTICAL_API_URL", clean || "http://127.0.0.1:8000");
+  const clean = (url || DEFAULT_API_URL).trim().replace(/\/+$/, "");
+  localStorage.setItem("tacticai_api_url", clean);
+  return clean;
 }
 
-export async function checkBackendHealth() {
-  try {
-    const res = await fetch(`${getApiUrl()}/api/sessions`, { signal: AbortSignal.timeout(3000) });
-    if (!res.ok) return { online: false, sessions: [] };
-    const sessions = await res.json();
-    return { online: true, sessions };
-  } catch {
-    return { online: false, sessions: [] };
+export async function checkBackendHealth(retries = 2) {
+  const url = getApiUrl();
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(`${url}/api/sessions`, {
+        signal: controller.signal,
+        headers: { Accept: "application/json" },
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const sessions = await res.json();
+        return { online: true, sessions: Array.isArray(sessions) ? sessions : [] };
+      }
+    } catch {
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 1200));
+      }
+    }
   }
+  return { online: false, sessions: [] };
 }
 
 export async function uploadVideoChunked(file, onProgress) {
-  const chunkSize = 5 * 1024 * 1024;
-  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
-  const uploadId = crypto.randomUUID().slice(0, 12);
-  let fileId = null;
+  const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB
+  const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+  const uploadId = `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  let finalFileId = null;
 
   for (let idx = 0; idx < totalChunks; idx++) {
-    const start = idx * chunkSize;
-    const end = Math.min(file.size, start + chunkSize);
-    const blob = file.slice(start, end);
+    const start = idx * CHUNK_SIZE;
+    const end = Math.min(file.size, start + CHUNK_SIZE);
+    const chunkBlob = file.slice(start, end);
 
     const formData = new FormData();
     formData.append("upload_id", uploadId);
     formData.append("chunk_index", String(idx));
     formData.append("total_chunks", String(totalChunks));
     formData.append("filename", file.name);
-    formData.append("chunk", blob, "chunk.bin");
+    formData.append("chunk", chunkBlob, "chunk.bin");
 
     const res = await fetch(`${getApiUrl()}/api/upload_chunk`, {
       method: "POST",
       body: formData,
     });
     if (!res.ok) {
-      throw new Error(`Upload chunk ${idx + 1}/${totalChunks} failed (HTTP ${res.status})`);
+      throw new Error(`Eroare la încărcarea pachetului ${idx + 1}/${totalChunks}`);
     }
-    const data = await res.json();
-    onProgress(Math.round(((idx + 1) / totalChunks) * 100));
-    if (data.status === "completed") {
-      fileId = data.file_id;
+    const resp = await res.json();
+    if (resp.file_id) {
+      finalFileId = resp.file_id;
+    }
+    if (onProgress) {
+      onProgress(Math.round(((idx + 1) / totalChunks) * 100));
     }
   }
-  return fileId;
+  return finalFileId;
 }
 
-export async function startAnalysisApi(payloadObj) {
+export async function startAnalysisApi(payload) {
   const formData = new FormData();
-  Object.entries(payloadObj).forEach(([k, v]) => {
-    if (v !== null && v !== undefined && v !== "") {
-      formData.append(k, String(v));
+  Object.entries(payload).forEach(([key, val]) => {
+    if (val !== null && val !== undefined) {
+      formData.append(key, String(val));
     }
   });
+
   const res = await fetch(`${getApiUrl()}/api/analyze`, {
     method: "POST",
     body: formData,
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Eroare backend (${res.status}): ${errText}`);
+  }
   return res.json();
 }
 
-export async function getJobStatusApi(sessionId) {
-  const res = await fetch(`${getApiUrl()}/api/status/${sessionId}`);
+export async function pollJobStatusApi(jobId) {
+  const res = await fetch(`${getApiUrl()}/api/status/${jobId}`);
+  if (!res.ok) {
+    throw new Error("Nu s-a putut citi statusul analizei.");
+  }
   return res.json();
 }
 
 export async function getSessionResultsApi(sessionId) {
   const res = await fetch(`${getApiUrl()}/api/results/${sessionId}`);
-  if (!res.ok) throw new Error("Results not found");
+  if (!res.ok) {
+    throw new Error("Nu s-au putut încărca rezultatele sesiunii.");
+  }
   return res.json();
 }
 
@@ -110,21 +137,62 @@ export async function extractPhaseClipApi(sessionId, timestampSec) {
   return res.json();
 }
 
-export async function runBenchmarkApi(sessionId) {
-  const res = await fetch(`${getApiUrl()}/api/benchmark/${sessionId}`, {
+export async function startBenchmarkJobApi({
+  sessionId = "",
+  models = "yolov8n.pt,yolov8s.pt,yolo11n.pt,rtdetr-l.pt",
+  trackers = "bytetrack.yaml,botsort.yaml",
+  devices = "cuda",
+  maxFrames = 90,
+}) {
+  const formData = new FormData();
+  if (sessionId) formData.append("session_id", sessionId);
+  formData.append("models", models);
+  formData.append("trackers", trackers);
+  formData.append("devices", devices);
+  formData.append("max_frames", String(maxFrames));
+
+  const res = await fetch(`${getApiUrl()}/api/benchmark`, {
     method: "POST",
+    body: formData,
   });
-  if (!res.ok) throw new Error("Benchmark failed");
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Benchmark error: ${txt}`);
+  }
   return res.json();
 }
 
-export async function runGroundTruthEvalApi(sessionId, gtJsonStr) {
+export async function pollBenchmarkStatusApi(benchId) {
+  const res = await fetch(`${getApiUrl()}/api/benchmark/status/${benchId}`);
+  if (!res.ok) throw new Error("Nu s-a putut citi statusul benchmark-ului.");
+  return res.json();
+}
+
+export async function runGroundTruthEvalApi(sessionId, gtJsonStr, toleranceSec = 3.0) {
   const formData = new FormData();
   formData.append("ground_truth_json", gtJsonStr);
+  formData.append("tolerance_sec", String(toleranceSec));
   const res = await fetch(`${getApiUrl()}/api/evaluate_ground_truth/${sessionId}`, {
     method: "POST",
     body: formData,
   });
   if (!res.ok) throw new Error("Ground-truth evaluation failed");
+  return res.json();
+}
+
+export async function askTacticalChatApi(sessionId, question) {
+  const formData = new FormData();
+  formData.append("question", question);
+  const res = await fetch(`${getApiUrl()}/api/chat/${sessionId}`, {
+    method: "POST",
+    body: formData,
+  });
+  if (!res.ok) throw new Error("Nu s-a putut obține răspunsul de la Gemini.");
+  return res.json();
+}
+
+export async function getTrackingFramesApi(sessionId) {
+  const res = await fetch(`${getApiUrl()}/api/tracking/${sessionId}`);
+  if (!res.ok) throw new Error("Nu s-au putut încărca cadrele 2D.");
   return res.json();
 }

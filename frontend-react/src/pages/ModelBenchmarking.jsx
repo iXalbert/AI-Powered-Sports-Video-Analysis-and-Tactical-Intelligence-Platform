@@ -1,12 +1,5 @@
 import React, { useState } from "react";
-import {
-  Gauge,
-  Play,
-  Download,
-  Loader2,
-  CheckCircle2,
-  Activity,
-} from "lucide-react";
+import { Gauge, Play, Download, Loader2 } from "lucide-react";
 import {
   BarChart,
   Bar,
@@ -16,37 +9,55 @@ import {
   ResponsiveContainer,
   CartesianGrid,
   Legend,
-  LineChart,
-  Line,
 } from "recharts";
-import { runBenchmarkApi, runGroundTruthEvalApi } from "../api";
+import {
+  startBenchmarkJobApi,
+  pollBenchmarkStatusApi,
+  runGroundTruthEvalApi,
+} from "../api";
+
+const ALL_BENCH_MODELS = [
+  "models/football_yolov8.pt",
+  "yolov8n.pt",
+  "yolov8s.pt",
+  "yolov8m.pt",
+  "yolo11n.pt",
+  "yolo11s.pt",
+  "yolov5su.pt",
+  "rtdetr-l.pt",
+];
 
 const SAMPLE_GT = JSON.stringify(
-  {
-    events: [
-      { timestamp_sec: 5, type: "shot" },
-      { timestamp_sec: 14, type: "possession_change" },
-      { timestamp_sec: 22, type: "shot" },
-    ],
-  },
+  [
+    { timestamp_sec: 5, attacking_team: "Home Team", flank: "Dreapta" },
+    { timestamp_sec: 14, attacking_team: "Away Team", flank: "Stânga" },
+    { timestamp_sec: 22, attacking_team: "Home Team", flank: "Centru" },
+  ],
   null,
   2
 );
 
-const PR_CURVE_DEMO = [
-  { recall: 0.0, yolo11: 1.0, yolov8: 1.0, rtdetr: 1.0 },
-  { recall: 0.2, yolo11: 0.98, yolov8: 0.95, rtdetr: 0.91 },
-  { recall: 0.4, yolo11: 0.95, yolov8: 0.91, rtdetr: 0.84 },
-  { recall: 0.6, yolo11: 0.91, yolov8: 0.85, rtdetr: 0.75 },
-  { recall: 0.8, yolo11: 0.82, yolov8: 0.72, rtdetr: 0.56 },
-  { recall: 1.0, yolo11: 0.45, yolov8: 0.35, rtdetr: 0.22 },
-];
-
 export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
-  const [benchData, setBenchData] = useState(activeSessionData?.benchmark || null);
+  const [selectedModels, setSelectedModels] = useState([
+    "yolov8n.pt",
+    "yolov8s.pt",
+    "yolo11n.pt",
+    "rtdetr-l.pt",
+  ]);
+  const [selectedTrackers, setSelectedTrackers] = useState([
+    "bytetrack.yaml",
+    "botsort.yaml",
+  ]);
+  const [device, setDevice] = useState("cuda");
+  const [maxFrames, setMaxFrames] = useState(90);
+
+  const [benchResults, setBenchResults] = useState([]);
+  const [benchProgress, setBenchProgress] = useState(0);
+  const [benchMsg, setBenchMsg] = useState("");
+  const [runningBench, setRunningBench] = useState(false);
+
   const [gtJson, setGtJson] = useState(SAMPLE_GT);
   const [gtResults, setGtResults] = useState(null);
-  const [runningBench, setRunningBench] = useState(false);
   const [runningGt, setRunningGt] = useState(false);
 
   if (!activeSessionData) {
@@ -68,24 +79,60 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
   }
 
   const sid = activeSessionData.session_id;
-  const rows = benchData?.comparison_rows || [];
 
-  const chartData = rows.map((r) => ({
-    name: `${r.model_name.replace(".pt", "")} (${r.tracker_name.replace(".yaml", "")})`,
-    FPS: r.fps,
-    Latency_ms: r.latency_ms,
-    Stability: r.tracking_stability_pct,
-  }));
+  const toggleModel = (m) => {
+    setSelectedModels((prev) =>
+      prev.includes(m) ? prev.filter((x) => x !== m) : [...prev, m]
+    );
+  };
+
+  const toggleTracker = (t) => {
+    setSelectedTrackers((prev) =>
+      prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t]
+    );
+  };
 
   const handleRunBenchmark = async () => {
+    if (!selectedModels.length || !selectedTrackers.length) {
+      alert("Selectează cel puțin un model și un tracker.");
+      return;
+    }
     setRunningBench(true);
+    setBenchProgress(5);
+    setBenchMsg("Inițializare benchmark...");
+
     try {
-      const res = await runBenchmarkApi(sid);
-      setBenchData(res);
+      const { bench_id } = await startBenchmarkJobApi({
+        sessionId: sid,
+        models: selectedModels.join(","),
+        trackers: selectedTrackers.join(","),
+        devices: device,
+        maxFrames,
+      });
+
+      const interval = setInterval(async () => {
+        try {
+          const st = await pollBenchmarkStatusApi(bench_id);
+          setBenchProgress(st.progress || 0);
+          setBenchMsg(st.message || "");
+
+          if (st.status === "completed") {
+            clearInterval(interval);
+            setBenchResults(st.results || []);
+            setRunningBench(false);
+          } else if (st.status === "failed") {
+            clearInterval(interval);
+            setRunningBench(false);
+            alert(st.error || "Eroare benchmark.");
+          }
+        } catch {
+          clearInterval(interval);
+          setRunningBench(false);
+        }
+      }, 1500);
     } catch (e) {
-      alert(e.message);
-    } finally {
       setRunningBench(false);
+      alert(e.message);
     }
   };
 
@@ -102,15 +149,13 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
   };
 
   const handleExportCsv = () => {
-    if (!rows.length) return;
-    const header = "Model,Tracker,Device,FPS,Latency_ms,Total_Detections,Unique_IDs,Stability_pct\n";
-    const body = rows
-      .map(
-        (r) =>
-          `${r.model_name},${r.tracker_name},${r.device},${r.fps},${r.latency_ms},${r.total_detections},${r.unique_track_ids},${r.tracking_stability_pct}`
-      )
-      .join("\n");
-    const blob = new Blob([header + body], { type: "text/csv" });
+    if (!benchResults.length) return;
+    const keys = Object.keys(benchResults[0]);
+    const csv = [
+      keys.join(","),
+      ...benchResults.map((r) => keys.map((k) => r[k]).join(",")),
+    ].join("\n");
+    const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -119,16 +164,22 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
     URL.revokeObjectURL(url);
   };
 
+  const chartData = benchResults.map((r) => ({
+    name: `${r.model.split("/").pop().replace(".pt", "")} (${r.tracker})`,
+    FPS: r.fps,
+    Latency_ms: r.avg_latency_ms,
+    Consistency: r.team_consistency_pct,
+  }));
+
   return (
-    <div className="space-y-6">
-      {/* Header */}
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-white tracking-tight">
-            Model Benchmarking &amp; Ground-Truth Evaluation
+          <h1 className="text-xl font-bold text-white tracking-tight">
+            Evaluare Cantitativă &amp; Studiu de Ablație (Benchmarking)
           </h1>
-          <p className="text-xs text-gray-400 mt-0.5">
-            Hardware &amp; Model FPS • Detection Accuracy • Tracking Stability • Event Matching
+          <p className="text-xs text-gray-400">
+            Compară viteza (FPS), latența (ms), Silhouette Score CIELAB și stabilitatea tracking-ului.
           </p>
         </div>
 
@@ -136,50 +187,117 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
           <button
             onClick={handleRunBenchmark}
             disabled={runningBench}
-            className="flex items-center gap-2 bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-semibold text-xs px-4 py-2.5 rounded-lg transition cursor-pointer"
+            className="flex items-center gap-2 bg-emerald-500 hover:bg-emerald-400 text-gray-950 font-semibold text-xs px-4 py-2 rounded-lg transition cursor-pointer"
           >
             {runningBench ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-            <span>{runningBench ? "Running Benchmark..." : "Run New Benchmark Job"}</span>
+            <span>{runningBench ? `${benchProgress}% — ${benchMsg}` : "🚀 Rulează Benchmark Comparativ"}</span>
           </button>
 
           <button
             onClick={handleExportCsv}
-            disabled={!rows.length}
-            className="flex items-center gap-1.5 bg-[#111827] hover:bg-gray-800 border border-gray-700 text-xs font-medium text-gray-200 px-3.5 py-2.5 rounded-lg cursor-pointer disabled:opacity-40"
+            disabled={!benchResults.length}
+            className="flex items-center gap-1.5 bg-[#111827] hover:bg-gray-800 border border-gray-700 text-xs font-medium text-gray-200 px-3.5 py-2 rounded-lg cursor-pointer disabled:opacity-40"
           >
             <Download className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Export Benchmark CSV</span>
+            <span>Export CSV</span>
           </button>
         </div>
       </div>
 
-      {/* Top Row: Throughput & Latency (Left) + Tracker Stability (Right) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left 6 Cols: Model Throughput & Latency Comparison */}
-        <div className="lg:col-span-6 bg-[#111827] border border-gray-800/80 rounded-xl p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-white">
-              Model Throughput &amp; Latency Comparison (FPS vs ms/frame)
-            </h2>
-            <span className="text-[11px] text-emerald-400 font-mono">
-              {benchData?.hardware_device || "CPU / MPS / CUDA"}
-            </span>
+      {/* Selector Modele, Trackere, Hardware & Cadre */}
+      <div className="bg-[#111827] border border-gray-800/80 rounded-xl p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+        <div className="lg:col-span-7">
+          <div className="text-[11px] text-gray-400 mb-1.5">Modele de Detecție selectate:</div>
+          <div className="flex flex-wrap gap-1.5">
+            {ALL_BENCH_MODELS.map((m) => {
+              const active = selectedModels.includes(m);
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => toggleModel(m)}
+                  className={`px-2.5 py-1 rounded-md text-xs border cursor-pointer ${
+                    active
+                      ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300 font-semibold"
+                      : "bg-[#0B111E] border-gray-800 text-gray-400"
+                  }`}
+                >
+                  {m.split("/").pop()}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="lg:col-span-5 grid grid-cols-3 gap-2.5">
+          <div>
+            <label className="text-[11px] text-gray-400 block mb-1">Trackere</label>
+            <div className="flex gap-1">
+              {["bytetrack.yaml", "botsort.yaml"].map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => toggleTracker(t)}
+                  className={`px-2 py-1 rounded text-[11px] border cursor-pointer ${
+                    selectedTrackers.includes(t)
+                      ? "bg-blue-500/20 border-blue-500/40 text-blue-300 font-semibold"
+                      : "bg-[#0B111E] border-gray-800 text-gray-400"
+                  }`}
+                >
+                  {t.replace(".yaml", "")}
+                </button>
+              ))}
+            </div>
           </div>
 
+          <div>
+            <label className="text-[11px] text-gray-400 block mb-1">Hardware</label>
+            <select
+              value={device}
+              onChange={(e) => setDevice(e.target.value)}
+              className="w-full bg-[#0B111E] border border-gray-700 rounded-md px-2 py-1 text-xs text-white"
+            >
+              <option value="cuda">CUDA (Colab GPU)</option>
+              <option value="mps">MPS (Mac Silicon)</option>
+              <option value="cpu">CPU</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="text-[11px] text-gray-400 block mb-1">Cadre evaluate</label>
+            <select
+              value={maxFrames}
+              onChange={(e) => setMaxFrames(Number(e.target.value))}
+              className="w-full bg-[#0B111E] border border-gray-700 rounded-md px-2 py-1 text-xs text-white"
+            >
+              <option value={60}>60 cadre</option>
+              <option value={90}>90 cadre</option>
+              <option value={120}>120 cadre</option>
+              <option value={180}>180 cadre</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {/* Graficele Comparative */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="lg:col-span-6 bg-[#111827] border border-gray-800/80 rounded-xl p-4 space-y-3">
+          <h2 className="text-sm font-semibold text-white">
+            Viteză Inferență (FPS) vs Latență Medie (ms)
+          </h2>
+
           {chartData.length === 0 ? (
-            <div className="h-56 flex items-center justify-center text-xs text-gray-500 bg-[#0B111E] rounded-xl border border-gray-800">
-              Apasă „Run New Benchmark Job” pentru a compara YOLOv8n, YOLO11n și ByteTrack/BoT-SORT pe acest clip.
+            <div className="h-52 flex items-center justify-center text-xs text-gray-500 bg-[#0B111E] rounded-xl border border-gray-800">
+              Apasă „Rulează Benchmark Comparativ” pentru a evalua modelele pe clipul sesiunii.
             </div>
           ) : (
-            <div className="h-60 w-full bg-[#0B111E] rounded-xl p-3 border border-gray-800">
+            <div className="h-52 w-full bg-[#0B111E] rounded-xl p-3 border border-gray-800">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={chartData}>
                   <CartesianGrid stroke="#1F2937" strokeDasharray="3 3" />
                   <XAxis dataKey="name" tick={{ fontSize: 10, fill: "#9CA3AF" }} />
                   <YAxis tick={{ fontSize: 10, fill: "#9CA3AF" }} />
-                  <Tooltip
-                    contentStyle={{ backgroundColor: "#111827", borderColor: "#374151", fontSize: "12px" }}
-                  />
+                  <Tooltip contentStyle={{ backgroundColor: "#111827", borderColor: "#374151", fontSize: "12px" }} />
                   <Legend wrapperStyle={{ fontSize: "11px" }} />
                   <Bar dataKey="FPS" fill="#10B981" radius={[4, 4, 0, 0]} />
                   <Bar dataKey="Latency_ms" name="Latency (ms)" fill="#F59E0B" radius={[4, 4, 0, 0]} />
@@ -189,61 +307,16 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
           )}
         </div>
 
-        {/* Right 6 Cols: Tracker ID Stability & Ball Recall */}
-        <div className="lg:col-span-6 bg-[#111827] border border-gray-800/80 rounded-xl p-5 space-y-4">
-          <h2 className="text-base font-semibold text-white">
-            Tracker ID Consistency &amp; Ball Detection Recall
-          </h2>
-
-          {rows.length === 0 ? (
-            <div className="h-56 flex items-center justify-center text-xs text-gray-500 bg-[#0B111E] rounded-xl border border-gray-800">
-              Metricile de stabilitate a ID-urilor și detecție minge apar după rularea benchmark-ului.
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {rows.map((r, i) => (
-                <div
-                  key={i}
-                  className="bg-[#0B111E] border border-gray-800 rounded-xl p-3.5 space-y-2"
-                >
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-white">
-                      {r.model_name} + {r.tracker_name}
-                    </span>
-                    <span className="text-emerald-400 font-bold">
-                      Stability: {r.tracking_stability_pct}%
-                    </span>
-                  </div>
-                  <div className="w-full h-2 bg-gray-800 rounded-full overflow-hidden">
-                    <div
-                      className="bg-emerald-500 h-2 rounded-full"
-                      style={{ width: `${Math.min(100, r.tracking_stability_pct)}%` }}
-                    />
-                  </div>
-                  <div className="flex justify-between text-[11px] text-gray-400">
-                    <span>Unique IDs: {r.unique_track_ids}</span>
-                    <span>Ball Detections: {r.ball_detections}</span>
-                    <span>Speed: {r.fps} FPS</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Bottom Row: Ground-Truth Evaluation Matrix (Left) + Precision-Recall Curve (Right) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left 6 Cols: Ground-Truth Event Evaluation Matrix */}
-        <div className="lg:col-span-6 bg-[#111827] border border-gray-800/80 rounded-xl p-5 space-y-4">
+        {/* Ground-Truth Evaluation Matrix */}
+        <div className="lg:col-span-6 bg-[#111827] border border-gray-800/80 rounded-xl p-4 space-y-3">
           <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-white">
-              Ground-Truth Event Evaluation Matrix
+            <h2 className="text-sm font-semibold text-white">
+              Evaluare Ground-Truth Evenimente (Precision / Recall / F1)
             </h2>
             <button
               onClick={handleRunGtEval}
               disabled={runningGt}
-              className="bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-400 text-xs font-semibold px-3 py-1.5 rounded-lg cursor-pointer"
+              className="bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-400 text-xs font-semibold px-3 py-1 rounded-lg cursor-pointer"
             >
               {runningGt ? "Evaluating..." : "Evaluate JSON"}
             </button>
@@ -257,52 +330,63 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
           />
 
           {gtResults && (
-            <div className="grid grid-cols-3 gap-3 bg-[#0B111E] border border-emerald-500/30 rounded-xl p-3 text-center">
+            <div className="grid grid-cols-4 gap-2.5 bg-[#0B111E] border border-emerald-500/30 rounded-xl p-2.5 text-center">
               <div>
-                <div className="text-[11px] text-gray-400">Precision</div>
-                <div className="text-lg font-bold text-emerald-400">{gtResults.precision_pct}%</div>
+                <div className="text-[10px] text-gray-400">Precision</div>
+                <div className="text-base font-bold text-emerald-400">{gtResults.precision_pct}%</div>
               </div>
               <div>
-                <div className="text-[11px] text-gray-400">Recall</div>
-                <div className="text-lg font-bold text-blue-400">{gtResults.recall_pct}%</div>
+                <div className="text-[10px] text-gray-400">Recall</div>
+                <div className="text-base font-bold text-blue-400">{gtResults.recall_pct}%</div>
               </div>
               <div>
-                <div className="text-[11px] text-gray-400">F1-Score</div>
-                <div className="text-lg font-bold text-white">{gtResults.f1_score_pct}%</div>
+                <div className="text-[10px] text-gray-400">F1-Score</div>
+                <div className="text-base font-bold text-white">{gtResults.f1_score_pct}%</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-gray-400">Eroare Timp</div>
+                <div className="text-base font-bold text-amber-400">{gtResults.mean_timestamp_error_sec}s</div>
               </div>
             </div>
           )}
         </div>
-
-        {/* Right 6 Cols: Precision-Recall Curve & Error Analysis (Placeholder Faza 2) */}
-        <div className="lg:col-span-6 bg-[#111827] border border-gray-800/80 rounded-xl p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-white">
-              Precision-Recall Curve &amp; Error Analysis
-            </h2>
-            <span className="text-[10px] px-2 py-0.5 rounded bg-gray-800 text-gray-400">
-              Preview Faza 2
-            </span>
-          </div>
-
-          <div className="h-52 w-full bg-[#0B111E] rounded-xl p-3 border border-gray-800">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={PR_CURVE_DEMO}>
-                <CartesianGrid stroke="#1F2937" strokeDasharray="3 3" />
-                <XAxis dataKey="recall" tick={{ fontSize: 10, fill: "#9CA3AF" }} />
-                <YAxis tick={{ fontSize: 10, fill: "#9CA3AF" }} />
-                <Tooltip
-                  contentStyle={{ backgroundColor: "#111827", borderColor: "#374151", fontSize: "12px" }}
-                />
-                <Legend wrapperStyle={{ fontSize: "11px" }} />
-                <Line type="monotone" dataKey="yolo11" name="YOLO11" stroke="#10B981" strokeWidth={2} dot={false} />
-                <Line type="monotone" dataKey="yolov8" name="YOLOv8" stroke="#3B82F6" strokeWidth={2} dot={false} />
-                <Line type="monotone" dataKey="rtdetr" name="RT-DETR" stroke="#F59E0B" strokeWidth={2} dot={false} />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
       </div>
+
+      {/* Tabel detaliat rezultate benchmark */}
+      {benchResults.length > 0 && (
+        <div className="bg-[#111827] border border-gray-800/80 rounded-xl p-4 overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-gray-800 text-[11px] text-gray-400 uppercase">
+                <th className="py-2 px-2">Model</th>
+                <th className="py-2 px-2">Tracker</th>
+                <th className="py-2 px-2">Device</th>
+                <th className="py-2 px-2">FPS</th>
+                <th className="py-2 px-2">Latency</th>
+                <th className="py-2 px-2">Players/Frame</th>
+                <th className="py-2 px-2">Ball Recall</th>
+                <th className="py-2 px-2">Silhouette</th>
+                <th className="py-2 px-2">Team Consistency</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-800/60">
+              {benchResults.map((r, i) => (
+                <tr key={i}>
+                  <td className="py-2 px-2 font-mono text-emerald-400">{r.model}</td>
+                  <td className="py-2 px-2">{r.tracker}</td>
+                  <td className="py-2 px-2">{r.device}</td>
+                  <td className="py-2 px-2 font-bold text-white">{r.fps}</td>
+                  <td className="py-2 px-2">{r.avg_latency_ms} ms</td>
+                  <td className="py-2 px-2">{r.avg_players_per_frame}</td>
+                  <td className="py-2 px-2">{r.ball_recall_frames_pct}%</td>
+                  <td className="py-2 px-2">{r.team_silhouette_score}</td>
+                  <td className="py-2 px-2 font-semibold text-emerald-400">{r.team_consistency_pct}%</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

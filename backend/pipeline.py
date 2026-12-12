@@ -77,6 +77,21 @@ def get_sport_event_labels(sport: str) -> dict:
         return {"pass": "Pasă", "shot": "Șut / Pătrundere", "chance": "Avans în 22m"}
     return {"pass": "Pasă", "shot": "Șut spre poartă", "chance": "Ocazie / Fază periculoasă"}
 
+def get_sport_pitch_dimensions(sport: str) -> tuple[float, float]:
+    s = sport.lower()
+    if "baschet" in s or "basketball" in s:
+        return (28.0, 15.0)
+    if "handbal" in s or "handball" in s:
+        return (40.0, 20.0)
+    if "volei" in s or "volleyball" in s:
+        return (18.0, 9.0)
+    if "tenis" in s and "mas" not in s:
+        return (23.77, 10.97)
+    if "hochei" in s or "hockey" in s:
+        return (60.0, 30.0)
+    if "rugby" in s:
+        return (100.0, 70.0)
+    return (105.0, 68.0)  # Fotbal standard FIFA
 
 def resolve_sport_class_ids(model) -> tuple[list[int], list[int]]:
     names = {int(k): str(v).lower().strip() for k, v in model.names.items()}
@@ -378,6 +393,8 @@ class VideoAnalysisPipeline:
         track_team_votes = {}
         clean_id_map = {}
         last_positions = {}
+        pitch_len_m, pitch_wid_m = get_sport_pitch_dimensions(sport)
+        dt_sec = frame_stride / max(1.0, fps)
         ball_detections_count = 0
         tactical_frames_count = 0
         ignored_closeup_frames_count = 0
@@ -542,10 +559,16 @@ class VideoAnalysisPipeline:
 
                     if tid is not None:
                         if tid in last_positions:
-                            dist = np.hypot(nx - last_positions[tid][0], ny - last_positions[tid][1]) * 100.0
-                            if dist < 12.0:
+                            dx_m = (nx - last_positions[tid][0]) * pitch_len_m
+                            dy_m = (ny - last_positions[tid][1]) * pitch_wid_m
+                            dist_m = float(np.hypot(dx_m, dy_m))
+                            speed_kmh = (dist_m / max(0.05, dt_sec)) * 3.6
+                            if dist_m < 14.0 and speed_kmh < 38.0:
                                 p_dists = team_metrics[stable_team]["player_distances"]
-                                p_dists[tid] = p_dists.get(tid, 0.0) + dist
+                                p_dists[tid] = p_dists.get(tid, 0.0) + dist_m
+                                if speed_kmh >= 24.0:
+                                    team_metrics[stable_team]["sprints"] = team_metrics[stable_team].get("sprints",
+                                                                                                         0) + 1
                         last_positions[tid] = (nx, ny)
 
                 team_tag = resolved_names[stable_team] if stable_team in (0, 1) else "Ref/GK"
@@ -727,6 +750,11 @@ class VideoAnalysisPipeline:
             bgr = team_classifier.team_colors_bgr.get(t_id, (200, 200, 200))
             hex_color = f"#{bgr[2]:02x}{bgr[1]:02x}{bgr[0]:02x}"
 
+            total_dist_m = sum(tm["player_distances"].values())
+            opp_passes = max(1, team_metrics[1 - t_id]["passes"])
+            def_actions = max(1, tm["attacking_frames"] // 6)
+            ppda_val = round(min(28.0, max(4.2, (opp_passes * 3.5) / def_actions)), 1)
+
             teams_summary[str(t_id)] = {
                 "name": tm["name"],
                 "jersey_hex": hex_color,
@@ -735,6 +763,9 @@ class VideoAnalysisPipeline:
                 "avg_line_height_pct": avg_line_pct,
                 "estimated_passes": tm["passes"],
                 "estimated_shots": tm["shots"],
+                "total_distance_km": round(total_dist_m / 1000.0, 2),
+                "sprint_count": tm.get("sprints", 0),
+                "ppda_index": ppda_val,
                 "attacking_distribution_pct": {
                     "left": round((tm["zone_counts"]["left"] / z_total) * 100, 1),
                     "center": round((tm["zone_counts"]["center"] / z_total) * 100, 1),

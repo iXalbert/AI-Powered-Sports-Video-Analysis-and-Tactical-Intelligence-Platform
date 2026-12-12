@@ -95,3 +95,38 @@ def generate_tactical_report(
     except Exception as e:
         print(f"⚠️ Gemini API indisponibil ({e}), se folosește raportul tactic determinist.")
         return _build_deterministic_fallback_report(stats)
+
+def answer_tactical_question(question: str, stats: dict, report: dict | None = None) -> str:
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    t0 = stats.get("teams", {}).get("0", {})
+    t1 = stats.get("teams", {}).get("1", {})
+
+    if not api_key or api_key.startswith("your_"):
+        return (
+            f"[Mod Determinist] {t0.get('name', 'Echipa 1')} are {t0.get('attacking_share_pct', 0)}% posesie ofensivă, "
+            f"{t0.get('total_distance_km', 0)} km alergați și {t0.get('estimated_passes', 0)} pase, "
+            f"iar {t1.get('name', 'Echipa 2')} are {t1.get('attacking_share_pct', 0)}% posesie, "
+            f"{t1.get('total_distance_km', 0)} km alergați și {t1.get('estimated_passes', 0)} pase."
+        )
+
+    try:
+        client = genai.Client(api_key=api_key)
+        context = {
+            "sport": stats.get("sport"),
+            "teams": stats.get("teams"),
+            "events": stats.get("timeline_events", [])[:20],
+            "report_summary": report or {}
+        }
+        prompt = (
+            "Ești un analist tactic sportiv profesionist (TacticAI Assistant). "
+            "Răspunde concis, clar și ancorat strict în cifrele de mai jos la întrebarea antrenorului.\n\n"
+            f"Date meci:\n{json.dumps(context, ensure_ascii=False)}\n\n"
+            f"Întrebarea utilizatorului: {question}"
+        )
+        res = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[prompt]
+        )
+        return res.text.strip()
+    except Exception as e:
+        return f"Eroare temporară Gemini ({e}). {t0.get('name')} vs {t1.get('name')}: {t0.get('attacking_share_pct')}% vs {t1.get('attacking_share_pct')}%."
