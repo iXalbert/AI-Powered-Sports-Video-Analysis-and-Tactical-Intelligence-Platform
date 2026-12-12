@@ -164,11 +164,18 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
     URL.revokeObjectURL(url);
   };
 
-  const chartData = benchResults.map((r) => ({
+  const perfChartData = benchResults.map((r) => ({
     name: `${r.model.split("/").pop().replace(".pt", "")} (${r.tracker})`,
     FPS: r.fps,
     Latency_ms: r.avg_latency_ms,
-    Consistency: r.team_consistency_pct,
+  }));
+
+  const accuracyChartData = benchResults.map((r) => ({
+    name: `${r.model.split("/").pop().replace(".pt", "")} (${r.tracker})`,
+    Team_Consistency: r.team_consistency_pct,
+    Ball_Recall: r.ball_recall_frames_pct,
+    Players_Frame: r.avg_players_per_frame,
+    Unique_IDs: r.unique_track_ids,
   }));
 
   return (
@@ -279,39 +286,92 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
         </div>
       </div>
 
-      {/* Graficele Comparative */}
+      {/* 2 Grafice Dinamice Comparative (Recharts) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Grafic 1: FPS vs Latență */}
         <div className="lg:col-span-6 bg-[#111827] border border-gray-800/80 rounded-xl p-4 space-y-3">
           <h2 className="text-sm font-semibold text-white">
-            Viteză Inferență (FPS) vs Latență Medie (ms)
+            1. Viteză Inferență (FPS) vs Latență Medie (ms)
           </h2>
 
-          {chartData.length === 0 ? (
-            <div className="h-52 flex items-center justify-center text-xs text-gray-500 bg-[#0B111E] rounded-xl border border-gray-800">
-              Apasă „Rulează Benchmark Comparativ” pentru a evalua modelele pe clipul sesiunii.
+          {perfChartData.length === 0 ? (
+            <div className="h-56 flex items-center justify-center text-xs text-gray-500 bg-[#0B111E] rounded-xl border border-gray-800">
+              Apasă „Rulează Benchmark Comparativ” pentru graficul interactiv FPS / Latență.
             </div>
           ) : (
-            <div className="h-52 w-full bg-[#0B111E] rounded-xl p-3 border border-gray-800">
+            <div className="h-56 w-full bg-[#0B111E] rounded-xl p-3 border border-gray-800">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={chartData}>
+                <BarChart data={perfChartData} layout="vertical" margin={{ left: 10, right: 15 }}>
                   <CartesianGrid stroke="#1F2937" strokeDasharray="3 3" />
-                  <XAxis dataKey="name" tick={{ fontSize: 10, fill: "#9CA3AF" }} />
-                  <YAxis tick={{ fontSize: 10, fill: "#9CA3AF" }} />
-                  <Tooltip contentStyle={{ backgroundColor: "#111827", borderColor: "#374151", fontSize: "12px" }} />
+                  <XAxis type="number" tick={{ fontSize: 10, fill: "#9CA3AF" }} />
+                  <YAxis
+                    type="category"
+                    dataKey="name"
+                    width={115}
+                    tick={{ fontSize: 10, fill: "#E5E7EB" }}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: "#111827",
+                      borderColor: "#374151",
+                      fontSize: "12px",
+                    }}
+                  />
                   <Legend wrapperStyle={{ fontSize: "11px" }} />
-                  <Bar dataKey="FPS" fill="#10B981" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey="Latency_ms" name="Latency (ms)" fill="#F59E0B" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="FPS" name="FPS (mai mare = mai bun)" fill="#10B981" radius={[0, 4, 4, 0]} />
+                  <Bar dataKey="Latency_ms" name="Latență (ms)" fill="#F59E0B" radius={[0, 4, 4, 0]} />
                 </BarChart>
               </ResponsiveContainer>
             </div>
           )}
         </div>
 
-        {/* Ground-Truth Evaluation Matrix */}
+        {/* Grafic 2: Stabilitate Tracking, Team Consistency % & Ball Recall % */}
         <div className="lg:col-span-6 bg-[#111827] border border-gray-800/80 rounded-xl p-4 space-y-3">
+          <h2 className="text-sm font-semibold text-white">
+            2. Consistență Echipe (%), Ball Recall (%) &amp; Stabilitate ID
+          </h2>
+
+          {accuracyChartData.length === 0 ? (
+            <div className="h-56 flex items-center justify-center text-xs text-gray-500 bg-[#0B111E] rounded-xl border border-gray-800">
+              Rezultatele de acuratețe și stabilitate a ID-urilor vor apărea dinamic aici.
+            </div>
+          ) : (
+            <div className="h-56 w-full bg-[#0B111E] rounded-xl p-3 border border-gray-800">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={accuracyChartData} layout="vertical" margin={{ left: 10, right: 15 }}>
+                  <CartesianGrid stroke="#1F2937" strokeDasharray="3 3" />
+                  <XAxis type="number" tick={{ fontSize: 10, fill: "#9CA3AF" }} />
+                  <YAxis
+                    type="category"
+                    dataKey="name"
+                    width={115}
+                    tick={{ fontSize: 10, fill: "#E5E7EB" }}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: "#111827",
+                      borderColor: "#374151",
+                      fontSize: "12px",
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: "11px" }} />
+                  <Bar dataKey="Team_Consistency" name="Team Consistency %" fill="#3B82F6" radius={[0, 4, 4, 0]} />
+                  <Bar dataKey="Ball_Recall" name="Ball Recall %" fill="#8B5CF6" radius={[0, 4, 4, 0]} />
+                  <Bar dataKey="Unique_IDs" name="ID-uri Unice" fill="#EC4899" radius={[0, 4, 4, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Evaluare Ground-Truth Evenimente + Tabel Detaliat */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="lg:col-span-5 bg-[#111827] border border-gray-800/80 rounded-xl p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-white">
-              Evaluare Ground-Truth Evenimente (Precision / Recall / F1)
+              Evaluare Ground-Truth Evenimente (F1-Score)
             </h2>
             <button
               onClick={handleRunGtEval}
@@ -330,63 +390,67 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
           />
 
           {gtResults && (
-            <div className="grid grid-cols-4 gap-2.5 bg-[#0B111E] border border-emerald-500/30 rounded-xl p-2.5 text-center">
+            <div className="grid grid-cols-4 gap-2 bg-[#0B111E] border border-emerald-500/30 rounded-xl p-2.5 text-center">
               <div>
                 <div className="text-[10px] text-gray-400">Precision</div>
-                <div className="text-base font-bold text-emerald-400">{gtResults.precision_pct}%</div>
+                <div className="text-sm font-bold text-emerald-400">{gtResults.precision_pct}%</div>
               </div>
               <div>
                 <div className="text-[10px] text-gray-400">Recall</div>
-                <div className="text-base font-bold text-blue-400">{gtResults.recall_pct}%</div>
+                <div className="text-sm font-bold text-blue-400">{gtResults.recall_pct}%</div>
               </div>
               <div>
                 <div className="text-[10px] text-gray-400">F1-Score</div>
-                <div className="text-base font-bold text-white">{gtResults.f1_score_pct}%</div>
+                <div className="text-sm font-bold text-white">{gtResults.f1_score_pct}%</div>
               </div>
               <div>
                 <div className="text-[10px] text-gray-400">Eroare Timp</div>
-                <div className="text-base font-bold text-amber-400">{gtResults.mean_timestamp_error_sec}s</div>
+                <div className="text-sm font-bold text-amber-400">{gtResults.mean_timestamp_error_sec}s</div>
               </div>
             </div>
           )}
         </div>
-      </div>
 
-      {/* Tabel detaliat rezultate benchmark */}
-      {benchResults.length > 0 && (
-        <div className="bg-[#111827] border border-gray-800/80 rounded-xl p-4 overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="border-b border-gray-800 text-[11px] text-gray-400 uppercase">
-                <th className="py-2 px-2">Model</th>
-                <th className="py-2 px-2">Tracker</th>
-                <th className="py-2 px-2">Device</th>
-                <th className="py-2 px-2">FPS</th>
-                <th className="py-2 px-2">Latency</th>
-                <th className="py-2 px-2">Players/Frame</th>
-                <th className="py-2 px-2">Ball Recall</th>
-                <th className="py-2 px-2">Silhouette</th>
-                <th className="py-2 px-2">Team Consistency</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-800/60">
-              {benchResults.map((r, i) => (
-                <tr key={i}>
-                  <td className="py-2 px-2 font-mono text-emerald-400">{r.model}</td>
-                  <td className="py-2 px-2">{r.tracker}</td>
-                  <td className="py-2 px-2">{r.device}</td>
-                  <td className="py-2 px-2 font-bold text-white">{r.fps}</td>
-                  <td className="py-2 px-2">{r.avg_latency_ms} ms</td>
-                  <td className="py-2 px-2">{r.avg_players_per_frame}</td>
-                  <td className="py-2 px-2">{r.ball_recall_frames_pct}%</td>
-                  <td className="py-2 px-2">{r.team_silhouette_score}</td>
-                  <td className="py-2 px-2 font-semibold text-emerald-400">{r.team_consistency_pct}%</td>
+        <div className="lg:col-span-7 bg-[#111827] border border-gray-800/80 rounded-xl p-4 overflow-x-auto">
+          <h2 className="text-sm font-semibold text-white mb-2">
+            Tabel Comparativ Metrici (Studiu de Ablație)
+          </h2>
+          {benchResults.length === 0 ? (
+            <p className="text-xs text-gray-500 py-8 text-center">
+              Niciun rezultat încă. Rulează benchmark-ul pentru a popula tabelul.
+            </p>
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-gray-800 text-[11px] text-gray-400 uppercase">
+                  <th className="py-2 px-2">Model</th>
+                  <th className="py-2 px-2">Tracker</th>
+                  <th className="py-2 px-2">FPS</th>
+                  <th className="py-2 px-2">Latency</th>
+                  <th className="py-2 px-2">Players/Fr</th>
+                  <th className="py-2 px-2">Ball Recall</th>
+                  <th className="py-2 px-2">Silhouette</th>
+                  <th className="py-2 px-2">Consistency</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-gray-800/60">
+                {benchResults.map((r, i) => (
+                  <tr key={i} className="hover:bg-gray-800/30">
+                    <td className="py-2 px-2 font-mono text-emerald-400">{r.model.split("/").pop()}</td>
+                    <td className="py-2 px-2">{r.tracker}</td>
+                    <td className="py-2 px-2 font-bold text-white">{r.fps}</td>
+                    <td className="py-2 px-2">{r.avg_latency_ms} ms</td>
+                    <td className="py-2 px-2">{r.avg_players_per_frame}</td>
+                    <td className="py-2 px-2">{r.ball_recall_frames_pct}%</td>
+                    <td className="py-2 px-2">{r.team_silhouette_score}</td>
+                    <td className="py-2 px-2 font-semibold text-emerald-400">{r.team_consistency_pct}%</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 }
