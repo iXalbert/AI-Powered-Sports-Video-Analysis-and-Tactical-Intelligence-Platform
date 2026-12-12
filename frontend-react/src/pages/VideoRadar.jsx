@@ -1,4 +1,4 @@
-import React, { useState, useRef, useMemo } from "react";
+import React, { useState, useRef, useMemo, useEffect } from "react";
 import {
   Play,
   Pause,
@@ -10,7 +10,7 @@ import {
   Video as VideoIcon,
   Crosshair,
 } from "lucide-react";
-import { getApiUrl } from "../api";
+import { getApiUrl, getTrackingFramesApi } from "../api";
 
 // Calculează Convex Hull (algoritmul Monotone Chain) pentru punctele jucătorilor pe terenul 2D
 function computeConvexHull(points) {
@@ -38,6 +38,21 @@ function computeConvexHull(points) {
   return lower.concat(upper);
 }
 
+// Calculează aria poligonului Convex Hull în m² (teren standard 105m x 68m)
+function computeHullAreaSqM(hull) {
+  if (!hull || hull.length < 3) return "0.0";
+  let area = 0;
+  for (let i = 0; i < hull.length; i++) {
+    const j = (i + 1) % hull.length;
+    const x1 = (hull[i].x / 100) * 105;
+    const y1 = (hull[i].y / 100) * 68;
+    const x2 = (hull[j].x / 100) * 105;
+    const y2 = (hull[j].y / 100) * 68;
+    area += x1 * y2 - x2 * y1;
+  }
+  return Math.round(Math.abs(area) / 2);
+}
+
 export default function VideoRadar({ activeSessionData, onNavigate }) {
   const videoRef = useRef(null);
   const [currentTime, setCurrentTime] = useState(0);
@@ -45,6 +60,7 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [selectedEvent, setSelectedEvent] = useState(null);
+  const [trackingFrames, setTrackingFrames] = useState([]);
 
   // Toggle-uri din header
   const [toggles, setToggles] = useState({
@@ -53,6 +69,25 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
     vectors: true,
     possession: true,
   });
+
+  const sid = activeSessionData?.session_id;
+
+  useEffect(() => {
+    let active = true;
+    if (!sid) return;
+    getTrackingFramesApi(sid)
+      .then((res) => {
+        if (active && Array.isArray(res.frames)) {
+          setTrackingFrames(res.frames);
+        }
+      })
+      .catch(() => {
+        if (active) setTrackingFrames([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sid]);
 
   if (!activeSessionData) {
     return (
@@ -80,38 +115,112 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
   const startOffset = stats.video_info?.start_sec || 0;
   const videoUrl = visuals.video_url ? `${getApiUrl()}${visuals.video_url}` : "";
 
-  // Poziții dinamice sincronizate cu secunda curentă a videoclipului (preview tactic 2D până la conectarea per-frame JSON)
-  const { teamAPlayers, teamBPlayers, ballPos, ballDistToGoal } = useMemo(() => {
+  // Căutăm cadrul real din tracking_data.json sincronizat cu secunda curentă (sau fallback la preview dacă nu există)
+  const { teamAPlayers, teamBPlayers, ballPos, prevBallPos, ballDistToGoal, isRealTelemetry, activePhaseTeam } = useMemo(() => {
+    if (trackingFrames.length > 0) {
+      const targetSec = startOffset + currentTime;
+      let bestIdx = 0;
+      let bestDiff = Infinity;
+      for (let i = 0; i < trackingFrames.length; i++) {
+        const diff = Math.abs((trackingFrames[i].timestamp_sec || 0) - targetSec);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestIdx = i;
+        }
+      }
+
+      const frame = trackingFrames[bestIdx];
+      const prevFrame = bestIdx > 0 ? trackingFrames[bestIdx - 1] : null;
+      const prevPlayerMap = new Map();
+      if (prevFrame?.players) {
+        prevFrame.players.forEach((p) => {
+          if (p.track_id != null && p.pitch_norm) {
+            prevPlayerMap.set(p.track_id, p.pitch_norm);
+          }
+        });
+      }
+
+      const aList = [];
+      const bList = [];
+
+      (frame?.players || []).forEach((p) => {
+        const [nx, ny] = p.pitch_norm || [0.5, 0.5];
+        const px = Math.max(3, Math.min(97, nx * 100));
+        const py = Math.max(4, Math.min(96, ny * 100));
+        const prev = prevPlayerMap.get(p.track_id);
+        const vx = prev ? (nx - prev[0]) * 180 : 0;
+        const vy = prev ? (ny - prev[1]) * 180 : 0;
+
+        const item = {
+          id: p.jersey_number ? `${p.track_id}(${p.jersey_number})` : (p.track_id ?? "?"),
+          x: px,
+          y: py,
+          vx: Math.max(-7, Math.min(7, vx)),
+          vy: Math.max(-7, Math.min(7, vy)),
+          gk: false,
+        };
+
+        if (p.team_id === 0) aList.push(item);
+        else if (p.team_id === 1) bList.push(item);
+      });
+
+      const bNorm = frame?.ball_norm;
+      const prevBNorm = prevFrame?.ball_norm;
+      const bPos = bNorm
+        ? { x: Math.max(2, Math.min(98, bNorm[0] * 100)), y: Math.max(3, Math.min(97, bNorm[1] * 100)) }
+        : { x: 50, y: 50 };
+      const pbPos = prevBNorm
+        ? { x: Math.max(2, Math.min(98, prevBNorm[0] * 100)), y: Math.max(3, Math.min(97, prevBNorm[1] * 100)) }
+        : { x: bPos.x - 4, y: bPos.y + 3 };
+
+      const bxMeters = (bPos.x / 100) * 105;
+      const byMeters = (bPos.y / 100) * 68;
+      const dLeft = Math.hypot(bxMeters - 0, byMeters - 34);
+      const dRight = Math.hypot(105 - bxMeters, byMeters - 34);
+      const distMeters = Math.min(dLeft, dRight).toFixed(1);
+
+      return {
+        teamAPlayers: aList,
+        teamBPlayers: bList,
+        ballPos: bPos,
+        prevBallPos: pbPos,
+        ballDistToGoal: distMeters,
+        isRealTelemetry: true,
+        activePhaseTeam: frame?.attacking_team || null,
+      };
+    }
+
+    // Fallback demonstrativ doar dacă tracking_data.json lipsește
     const phase = currentTime * 0.45;
     const shiftX = Math.sin(phase) * 8;
     const shiftY = Math.cos(phase * 0.7) * 5;
 
     const baseA = [
-      { id: 1, x: 7, y: 50, gk: true },
-      { id: 2, x: 24 + shiftX * 0.6, y: 18 + shiftY },
-      { id: 4, x: 22 + shiftX * 0.6, y: 40 + shiftY },
-      { id: 5, x: 22 + shiftX * 0.6, y: 62 + shiftY },
-      { id: 3, x: 25 + shiftX * 0.6, y: 84 + shiftY },
-      { id: 8, x: 38 + shiftX, y: 28 + shiftY },
-      { id: 6, x: 35 + shiftX, y: 50 + shiftY },
-      { id: 10, x: 42 + shiftX, y: 72 + shiftY },
-      { id: 11, x: 52 + shiftX * 1.2, y: 20 + shiftY },
-      { id: 9, x: 55 + shiftX * 1.2, y: 50 + shiftY },
-      { id: 7, x: 51 + shiftX * 1.2, y: 80 + shiftY },
+      { id: 1, x: 7, y: 50, gk: true, vx: 0, vy: 0 },
+      { id: 2, x: 24 + shiftX * 0.6, y: 18 + shiftY, gk: false, vx: 1.5, vy: -0.8 },
+      { id: 4, x: 22 + shiftX * 0.6, y: 40 + shiftY, gk: false, vx: 1.2, vy: 0.4 },
+      { id: 5, x: 22 + shiftX * 0.6, y: 62 + shiftY, gk: false, vx: 1.1, vy: -0.3 },
+      { id: 3, x: 25 + shiftX * 0.6, y: 84 + shiftY, gk: false, vx: 1.6, vy: 0.7 },
+      { id: 8, x: 38 + shiftX, y: 28 + shiftY, gk: false, vx: 2.2, vy: -0.5 },
+      { id: 6, x: 35 + shiftX, y: 50 + shiftY, gk: false, vx: 1.8, vy: 0.2 },
+      { id: 10, x: 42 + shiftX, y: 72 + shiftY, gk: false, vx: 2.4, vy: -0.9 },
+      { id: 11, x: 52 + shiftX * 1.2, y: 20 + shiftY, gk: false, vx: 2.8, vy: 0.6 },
+      { id: 9, x: 55 + shiftX * 1.2, y: 50 + shiftY, gk: false, vx: 3.1, vy: -0.4 },
+      { id: 7, x: 51 + shiftX * 1.2, y: 80 + shiftY, gk: false, vx: 2.7, vy: 0.5 },
     ];
 
     const baseB = [
-      { id: 13, x: 93, y: 50, gk: true },
-      { id: 2, x: 76 + shiftX * 0.6, y: 20 - shiftY },
-      { id: 4, x: 78 + shiftX * 0.6, y: 42 - shiftY },
-      { id: 5, x: 78 + shiftX * 0.6, y: 60 - shiftY },
-      { id: 3, x: 75 + shiftX * 0.6, y: 82 - shiftY },
-      { id: 14, x: 63 + shiftX, y: 30 - shiftY },
-      { id: 8, x: 65 + shiftX, y: 52 - shiftY },
-      { id: 21, x: 62 + shiftX, y: 74 - shiftY },
-      { id: 17, x: 49 + shiftX * 1.1, y: 24 - shiftY },
-      { id: 19, x: 46 + shiftX * 1.1, y: 50 - shiftY },
-      { id: 20, x: 48 + shiftX * 1.1, y: 76 - shiftY },
+      { id: 13, x: 93, y: 50, gk: true, vx: 0, vy: 0 },
+      { id: 2, x: 76 + shiftX * 0.6, y: 20 - shiftY, gk: false, vx: -1.4, vy: 0.6 },
+      { id: 4, x: 78 + shiftX * 0.6, y: 42 - shiftY, gk: false, vx: -1.1, vy: -0.3 },
+      { id: 5, x: 78 + shiftX * 0.6, y: 60 - shiftY, gk: false, vx: -1.2, vy: 0.4 },
+      { id: 3, x: 75 + shiftX * 0.6, y: 82 - shiftY, gk: false, vx: -1.5, vy: -0.5 },
+      { id: 14, x: 63 + shiftX, y: 30 - shiftY, gk: false, vx: -2.0, vy: 0.7 },
+      { id: 8, x: 65 + shiftX, y: 52 - shiftY, gk: false, vx: -1.7, vy: -0.2 },
+      { id: 21, x: 62 + shiftX, y: 74 - shiftY, gk: false, vx: -2.1, vy: 0.8 },
+      { id: 17, x: 49 + shiftX * 1.1, y: 24 - shiftY, gk: false, vx: -2.5, vy: -0.6 },
+      { id: 19, x: 46 + shiftX * 1.1, y: 50 - shiftY, gk: false, vx: -2.9, vy: 0.4 },
+      { id: 20, x: 48 + shiftX * 1.1, y: 76 - shiftY, gk: false, vx: -2.4, vy: -0.5 },
     ];
 
     const bx = Math.max(8, Math.min(92, 50 + Math.sin(phase * 1.3) * 24));
@@ -122,12 +231,17 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
       teamAPlayers: baseA,
       teamBPlayers: baseB,
       ballPos: { x: bx, y: by },
+      prevBallPos: { x: bx - 6, y: by + 4 },
       ballDistToGoal: distMeters,
+      isRealTelemetry: false,
+      activePhaseTeam: null,
     };
-  }, [currentTime]);
+  }, [trackingFrames, currentTime, startOffset]);
 
   const hullA = useMemo(() => computeConvexHull(teamAPlayers.filter((p) => !p.gk)), [teamAPlayers]);
   const hullB = useMemo(() => computeConvexHull(teamBPlayers.filter((p) => !p.gk)), [teamBPlayers]);
+  const hullAreaA = useMemo(() => computeHullAreaSqM(hullA), [hullA]);
+  const hullAreaB = useMemo(() => computeHullAreaSqM(hullB), [hullB]);
 
   const togglePlay = () => {
     if (!videoRef.current) return;
@@ -305,8 +419,14 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
                 Synchronized team compact shape / Convex Hull &amp; ball vector
               </p>
             </div>
-            <span className="text-[10px] px-2 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/20">
-              Live Sync Preview
+            <span
+              className={`text-[10px] px-2 py-0.5 rounded border ${
+                isRealTelemetry
+                  ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/25"
+                  : "bg-blue-500/10 text-blue-300 border-blue-500/20"
+              }`}
+            >
+              {isRealTelemetry ? `2D Telemetry (${trackingFrames.length} frames)` : "Live Sync Preview"}
             </span>
           </div>
 
@@ -326,7 +446,7 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
               <rect x="97.5" y="24.84" width="5.5" height="18.32" fill="none" stroke="#334155" strokeWidth="0.5" />
 
               {/* Convex Hull Team A */}
-              {hullA.length >= 3 && (
+              {toggles.boxes && hullA.length >= 3 && (
                 <polygon
                   points={hullA.map((p) => `${(p.x / 100) * 101 + 2},${(p.y / 100) * 64 + 2}`).join(" ")}
                   fill="rgba(59, 130, 246, 0.16)"
@@ -336,7 +456,7 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
               )}
 
               {/* Convex Hull Team B */}
-              {hullB.length >= 3 && (
+              {toggles.boxes && hullB.length >= 3 && (
                 <polygon
                   points={hullB.map((p) => `${(p.x / 100) * 101 + 2},${(p.y / 100) * 64 + 2}`).join(" ")}
                   fill="rgba(243, 244, 246, 0.12)"
@@ -345,25 +465,62 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
                 />
               )}
 
+              {/* Player Velocity Vectors */}
+              {toggles.vectors &&
+                teamAPlayers.map((p, i) => {
+                  const cx = (p.x / 100) * 101 + 2;
+                  const cy = (p.y / 100) * 64 + 2;
+                  return (
+                    <line
+                      key={`va-${i}`}
+                      x1={cx}
+                      y1={cy}
+                      x2={cx + (p.vx || 0)}
+                      y2={cy + (p.vy || 0)}
+                      stroke="#3B82F6"
+                      strokeWidth="0.4"
+                      opacity="0.8"
+                    />
+                  );
+                })}
+
+              {toggles.vectors &&
+                teamBPlayers.map((p, i) => {
+                  const cx = (p.x / 100) * 101 + 2;
+                  const cy = (p.y / 100) * 64 + 2;
+                  return (
+                    <line
+                      key={`vb-${i}`}
+                      x1={cx}
+                      y1={cy}
+                      x2={cx + (p.vx || 0)}
+                      y2={cy + (p.vy || 0)}
+                      stroke="#E5E7EB"
+                      strokeWidth="0.4"
+                      opacity="0.8"
+                    />
+                  );
+                })}
+
               {/* Ball Pass Vector */}
               {toggles.vectors && (
                 <line
-                  x1={(ballPos.x / 100) * 101 + 2 - 6}
-                  y1={(ballPos.y / 100) * 64 + 2 + 4}
+                  x1={(prevBallPos.x / 100) * 101 + 2}
+                  y1={(prevBallPos.y / 100) * 64 + 2}
                   x2={(ballPos.x / 100) * 101 + 2}
                   y2={(ballPos.y / 100) * 64 + 2}
                   stroke="#FACC15"
-                  strokeWidth="0.5"
+                  strokeWidth="0.55"
                   strokeDasharray="1,0.8"
                 />
               )}
 
               {/* Players Team A */}
-              {teamAPlayers.map((p) => {
+              {teamAPlayers.map((p, idx) => {
                 const cx = (p.x / 100) * 101 + 2;
                 const cy = (p.y / 100) * 64 + 2;
                 return (
-                  <g key={`a-${p.id}`}>
+                  <g key={`a-${p.id}-${idx}`}>
                     <circle
                       cx={cx}
                       cy={cy}
@@ -377,7 +534,7 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
                         x={cx}
                         y={cy + 0.75}
                         textAnchor="middle"
-                        fontSize="2.1"
+                        fontSize="2.0"
                         fontWeight="bold"
                         fill="#FFFFFF"
                       >
@@ -389,11 +546,11 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
               })}
 
               {/* Players Team B */}
-              {teamBPlayers.map((p) => {
+              {teamBPlayers.map((p, idx) => {
                 const cx = (p.x / 100) * 101 + 2;
                 const cy = (p.y / 100) * 64 + 2;
                 return (
-                  <g key={`b-${p.id}`}>
+                  <g key={`b-${p.id}-${idx}`}>
                     <circle
                       cx={cx}
                       cy={cy}
@@ -407,7 +564,7 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
                         x={cx}
                         y={cy + 0.75}
                         textAnchor="middle"
-                        fontSize="2.1"
+                        fontSize="2.0"
                         fontWeight="bold"
                         fill={p.gk ? "#FFFFFF" : "#111827"}
                       >
@@ -417,6 +574,18 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
                   </g>
                 );
               })}
+
+              {/* Ball Possession Halo */}
+              {toggles.possession && (
+                <circle
+                  cx={(ballPos.x / 100) * 101 + 2}
+                  cy={(ballPos.y / 100) * 64 + 2}
+                  r="3.4"
+                  fill="rgba(250, 204, 21, 0.2)"
+                  stroke="#FACC15"
+                  strokeWidth="0.3"
+                />
+              )}
 
               {/* Ball */}
               <circle
@@ -428,6 +597,12 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
                 strokeWidth="0.35"
               />
             </svg>
+
+            {toggles.possession && activePhaseTeam && (
+              <div className="absolute top-3 left-3 bg-[#0B111E]/90 border border-gray-700 px-2.5 py-1 rounded text-[11px] text-white">
+                Possession: <strong className="text-emerald-400">{activePhaseTeam}</strong>
+              </div>
+            )}
           </div>
 
           {/* 3 Live Tactical Metrics Footer */}
@@ -440,10 +615,10 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
               </span>
             </div>
             <div>
-              <span className="text-gray-400 block text-[11px]">Team Compactness:</span>
+              <span className="text-gray-400 block text-[11px]">Team Compactness (Hull):</span>
               <span className="font-semibold text-white">
-                <span className="text-blue-400">22.4m</span> |{" "}
-                <span className="text-emerald-400">28.1m</span>
+                <span className="text-blue-400">{hullAreaA} m²</span> |{" "}
+                <span className="text-emerald-400">{hullAreaB} m²</span>
               </span>
             </div>
             <div>

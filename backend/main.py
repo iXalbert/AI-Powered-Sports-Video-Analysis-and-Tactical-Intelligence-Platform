@@ -13,23 +13,13 @@ from dotenv import load_dotenv
 
 from backend.pipeline import VideoAnalysisPipeline, rerender_swapped_video
 from backend.analytics import generate_visual_analytics, extract_10s_clip
-from backend.llm_service import generate_tactical_report
+from backend.llm_service import generate_tactical_report, answer_tactical_question
 from backend.youtube_service import download_youtube_video
 from backend.benchmark import run_full_benchmark, evaluate_events_against_ground_truth, BENCHMARK_DIR
-from backend.llm_service import generate_tactical_report, answer_tactical_question
 
 load_dotenv()
 
 app = FastAPI(title="AI Sports Tactical Analysis API")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-from fastapi.middleware.cors import CORSMiddleware
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -50,6 +40,11 @@ app.mount("/benchmarks", StaticFiles(directory=BENCHMARK_DIR), name="benchmarks"
 jobs_status = {}
 benchmark_jobs = {}
 pipeline = VideoAnalysisPipeline(model_name="yolov8n.pt")
+
+
+@app.get("/api/health")
+def health_check():
+    return {"status": "ok"}
 
 
 @app.post("/api/upload_chunk")
@@ -97,7 +92,11 @@ def run_analysis_job(
     start_sec: float,
     duration_sec: Optional[float],
     model_name: str,
-    tracker_name: str
+    tracker_name: str,
+    conf_thresh: float = 0.15,
+    iou_thresh: float = 0.50,
+    frame_skip: int = 0,
+    filter_non_tactical: bool = True
 ):
     try:
         if youtube_url:
@@ -126,6 +125,10 @@ def run_analysis_job(
             duration_sec=duration_sec,
             model_name=model_name,
             tracker_name=tracker_name,
+            conf_thresh=conf_thresh,
+            iou_thresh=iou_thresh,
+            frame_skip=frame_skip,
+            filter_non_tactical=filter_non_tactical,
             progress_callback=update_progress
         )
         jobs_status[session_id]["progress"] = 90
@@ -198,6 +201,8 @@ def execute_benchmark_task(
             "progress": 100,
             "message": "Evaluare finalizată!",
             "results": output["results"],
+            "pr_curve": output.get("pr_curve", []),
+            "confusion_matrix": output.get("confusion_matrix", {}),
             "urls": {
                 "csv": "/benchmarks/benchmark_results.csv",
                 "perf_chart": "/benchmarks/latency_fps_comparison.png",
@@ -280,7 +285,11 @@ async def start_analysis(
     start_sec: float = Form(0.0),
     duration_sec: float = Form(0.0),
     model_name: str = Form("yolov8n.pt"),
-    tracker_name: str = Form("bytetrack.yaml")
+    tracker_name: str = Form("bytetrack.yaml"),
+    conf_thresh: float = Form(0.15),
+    iou_thresh: float = Form(0.50),
+    frame_skip: int = Form(0),
+    filter_non_tactical: bool = Form(True)
 ):
     has_file_id = bool(file_id and file_id.strip())
     if not file and not has_file_id and not (youtube_url and youtube_url.strip()):
@@ -330,7 +339,11 @@ async def start_analysis(
         max(0.0, start_sec),
         dur,
         model_name.strip() or "yolov8n.pt",
-        tracker_name.strip() or "bytetrack.yaml"
+        tracker_name.strip() or "bytetrack.yaml",
+        float(conf_thresh),
+        float(iou_thresh),
+        int(frame_skip),
+        bool(filter_non_tactical)
     )
 
     return {"session_id": session_id, "message": "Analysis started"}
@@ -440,6 +453,31 @@ def get_results(session_id: str):
         return json.load(f)
 
 
+@app.get("/api/tracking/{session_id}")
+def get_session_tracking_frames(session_id: str):
+    meta_file = os.path.join(STORAGE_DIR, session_id, "tracking_data.json")
+    if not os.path.exists(meta_file):
+        raise HTTPException(status_code=404, detail="Telemetria 2D nu a fost găsită.")
+    with open(meta_file, "r") as f:
+        data = json.load(f)
+    return {
+        "video_info": data.get("video_info", {}),
+        "teams": data.get("teams", {}),
+        "frames": data.get("frames", [])
+    }
+
+
+@app.post("/api/chat/{session_id}")
+def chat_with_match(session_id: str, question: str = Form(...)):
+    result_file = os.path.join(STORAGE_DIR, session_id, "final_result.json")
+    if not os.path.exists(result_file):
+        raise HTTPException(status_code=404, detail="Sesiunea nu a fost găsită.")
+    with open(result_file, "r") as f:
+        data = json.load(f)
+    answer = answer_tactical_question(question, data["stats"], data.get("tactical_report"))
+    return {"answer": answer}
+
+
 @app.post("/api/benchmark")
 async def start_benchmark(
     background_tasks: BackgroundTasks,
@@ -513,27 +551,3 @@ def evaluate_ground_truth_endpoint(
         tolerance_sec=tolerance_sec
     )
     return metrics
-
-@app.post("/api/chat/{session_id}")
-def chat_with_match(session_id: str, question: str = Form(...)):
-    result_file = os.path.join(STORAGE_DIR, session_id, "final_result.json")
-    if not os.path.exists(result_file):
-        raise HTTPException(status_code=404, detail="Sesiunea nu a fost găsită.")
-    with open(result_file, "r") as f:
-        data = json.load(f)
-    answer = answer_tactical_question(question, data["stats"], data.get("tactical_report"))
-    return {"answer": answer}
-
-
-@app.get("/api/tracking/{session_id}")
-def get_session_tracking_frames(session_id: str):
-    meta_file = os.path.join(STORAGE_DIR, session_id, "tracking_data.json")
-    if not os.path.exists(meta_file):
-        raise HTTPException(status_code=404, detail="Telemetria 2D nu a fost găsită.")
-    with open(meta_file, "r") as f:
-        data = json.load(f)
-    return {
-        "video_info": data.get("video_info", {}),
-        "teams": data.get("teams", {}),
-        "frames": data.get("frames", [])
-    }

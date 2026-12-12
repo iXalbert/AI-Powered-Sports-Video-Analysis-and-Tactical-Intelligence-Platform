@@ -63,6 +63,7 @@ class FFmpegVideoWriter:
             if self.proc.returncode != 0 and self.proc.stderr:
                 print("[FFmpeg Error]:", self.proc.stderr.read().decode("utf-8", errors="ignore")[:300])
 
+
 def get_sport_event_labels(sport: str) -> dict:
     s = sport.lower()
     if "baschet" in s or "basketball" in s:
@@ -76,6 +77,7 @@ def get_sport_event_labels(sport: str) -> dict:
     if "rugby" in s:
         return {"pass": "Pasă", "shot": "Șut / Pătrundere", "chance": "Avans în 22m"}
     return {"pass": "Pasă", "shot": "Șut spre poartă", "chance": "Ocazie / Fază periculoasă"}
+
 
 def get_sport_pitch_dimensions(sport: str) -> tuple[float, float]:
     s = sport.lower()
@@ -91,7 +93,8 @@ def get_sport_pitch_dimensions(sport: str) -> tuple[float, float]:
         return (60.0, 30.0)
     if "rugby" in s:
         return (100.0, 70.0)
-    return (105.0, 68.0)  # Fotbal standard FIFA
+    return (105.0, 68.0)
+
 
 def resolve_sport_class_ids(model) -> tuple[list[int], list[int]]:
     names = {int(k): str(v).lower().strip() for k, v in model.names.items()}
@@ -193,9 +196,22 @@ class VideoAnalysisPipeline:
             return RTDETR(model_name)
         return YOLO(model_name)
 
-    def _get_cache_path(self, input_path: str, start_frame: int, end_frame: int, stride: int, model_name: str, tracker_name: str) -> str:
+    def _get_cache_path(
+        self,
+        input_path: str,
+        start_frame: int,
+        end_frame: int,
+        stride: int,
+        model_name: str,
+        tracker_name: str,
+        conf_thresh: float = 0.15,
+        iou_thresh: float = 0.50
+    ) -> str:
         stat = os.stat(input_path)
-        sig = f"{os.path.basename(input_path)}_{stat.st_size}_{start_frame}_{end_frame}_{stride}_{model_name}_{tracker_name}_v2"
+        sig = (
+            f"{os.path.basename(input_path)}_{stat.st_size}_{start_frame}_{end_frame}_"
+            f"{stride}_{model_name}_{tracker_name}_{round(conf_thresh, 2)}_{round(iou_thresh, 2)}_v3"
+        )
         digest = hashlib.md5(sig.encode()).hexdigest()[:14]
         return os.path.join(self.cache_dir, f"tracks_{digest}.pkl")
 
@@ -210,6 +226,7 @@ class VideoAnalysisPipeline:
             color_hint_1: str = "Auto-detect",
             scoreboard_lab_0: np.ndarray | None = None,
             scoreboard_lab_1: np.ndarray | None = None,
+            filter_non_tactical: bool = True,
             max_sample_frames: int = 15
     ) -> TeamClassifier:
         classifier = TeamClassifier(outlier_threshold=72.0, sport=sport)
@@ -229,7 +246,10 @@ class VideoAnalysisPipeline:
             if (current_frame - start_frame) % step == 0:
                 results = self.model(frame, classes=player_class_ids, imgsz=640, device=self.device, verbose=False)[0]
                 detections = sv.Detections.from_ultralytics(results)
-                is_tact, _ = cam_filter.classify_frame(frame, detections.xyxy)
+                if filter_non_tactical:
+                    is_tact, _ = cam_filter.classify_frame(frame, detections.xyxy)
+                else:
+                    is_tact = True
                 if is_tact:
                     for xyxy in detections.xyxy:
                         classifier.collect_sample(frame, xyxy)
@@ -257,6 +277,10 @@ class VideoAnalysisPipeline:
         duration_sec: float | None = None,
         model_name: str = "yolov8n.pt",
         tracker_name: str = "bytetrack.yaml",
+        conf_thresh: float = 0.15,
+        iou_thresh: float = 0.50,
+        frame_skip: int = 0,
+        filter_non_tactical: bool = True,
         progress_callback=None
     ) -> dict:
 
@@ -281,7 +305,7 @@ class VideoAnalysisPipeline:
             end_frame = int(min(video_info.total_frames, start_frame + fps * 60 * 15))
 
         total_target_frames = max(1, end_frame - start_frame)
-        frame_stride = max(2, int(round(fps / 10.0)))
+        frame_stride = max(1, int(frame_skip)) if frame_skip and frame_skip > 0 else max(2, int(round(fps / 10.0)))
 
         # 1. Citire automată a tabelei de scor
         sb_info = self.scoreboard_reader.detect_from_video(input_path, start_frame, end_frame)
@@ -326,7 +350,8 @@ class VideoAnalysisPipeline:
             color_hint_0=c0_hint,
             color_hint_1=c1_hint,
             scoreboard_lab_0=sb_lab0,
-            scoreboard_lab_1=sb_lab1
+            scoreboard_lab_1=sb_lab1,
+            filter_non_tactical=filter_non_tactical
         )
         if progress_callback:
             progress_callback(20)
@@ -370,7 +395,9 @@ class VideoAnalysisPipeline:
         )
 
         # Cache de tracking salvat per configurație
-        cache_path = self._get_cache_path(input_path, start_frame, end_frame, frame_stride, model_name, tracker_name)
+        cache_path = self._get_cache_path(
+            input_path, start_frame, end_frame, frame_stride, model_name, tracker_name, conf_thresh, iou_thresh
+        )
         cached_tracks = None
         if os.path.exists(cache_path):
             try:
@@ -380,7 +407,6 @@ class VideoAnalysisPipeline:
                 cached_tracks = None
         new_cache_data = {}
 
-        raw_video_path = os.path.join(session_dir, "raw_annotated.mp4")
         output_video_path = os.path.join(session_dir, "annotated_video.mp4")
         metadata_path = os.path.join(session_dir, "tracking_data.json")
 
@@ -395,6 +421,7 @@ class VideoAnalysisPipeline:
         last_positions = {}
         pitch_len_m, pitch_wid_m = get_sport_pitch_dimensions(sport)
         dt_sec = frame_stride / max(1.0, fps)
+
         ball_detections_count = 0
         tactical_frames_count = 0
         ignored_closeup_frames_count = 0
@@ -413,8 +440,28 @@ class VideoAnalysisPipeline:
         prev_ball_norm = None
 
         team_metrics = {
-            0: {"name": resolved_names[0], "zone_counts": {"left": 0, "center": 0, "right": 0}, "player_distances": {}, "norm_x_positions": [], "attacking_frames": 0, "passes": 0, "shots": 0},
-            1: {"name": resolved_names[1], "zone_counts": {"left": 0, "center": 0, "right": 0}, "player_distances": {}, "norm_x_positions": [], "attacking_frames": 0, "passes": 0, "shots": 0}
+            0: {
+                "name": resolved_names[0],
+                "zone_counts": {"left": 0, "center": 0, "right": 0},
+                "player_distances": {},
+                "norm_x_positions": [],
+                "attacking_frames": 0,
+                "passes": 0,
+                "line_breaking_passes": 0,
+                "shots": 0,
+                "sprints": 0
+            },
+            1: {
+                "name": resolved_names[1],
+                "zone_counts": {"left": 0, "center": 0, "right": 0},
+                "player_distances": {},
+                "norm_x_positions": [],
+                "attacking_frames": 0,
+                "passes": 0,
+                "line_breaking_passes": 0,
+                "shots": 0,
+                "sprints": 0
+            }
         }
         timeline_events = []
 
@@ -448,7 +495,8 @@ class VideoAnalysisPipeline:
                     tracker=tracker_name,
                     classes=target_classes,
                     imgsz=1280,
-                    conf=0.12,
+                    conf=conf_thresh,
+                    iou=iou_thresh,
                     device=self.device,
                     verbose=False
                 )[0]
@@ -462,7 +510,11 @@ class VideoAnalysisPipeline:
                 b_conf_arr = b_dets.confidence if b_dets.confidence is not None else np.ones(len(b_xyxy_arr))
                 new_cache_data[frame_idx] = (p_xyxy_arr, p_tids_arr, b_xyxy_arr, b_conf_arr)
 
-            is_tactical, cam_reason = cam_filter.classify_frame(frame, p_xyxy_arr)
+            if filter_non_tactical:
+                is_tactical, cam_reason = cam_filter.classify_frame(frame, p_xyxy_arr)
+            else:
+                is_tactical, cam_reason = True, "TACTICAL_FORCED"
+
             detected_pitch_kps = []
             if is_tactical:
                 tactical_frames_count += 1
@@ -567,8 +619,7 @@ class VideoAnalysisPipeline:
                                 p_dists = team_metrics[stable_team]["player_distances"]
                                 p_dists[tid] = p_dists.get(tid, 0.0) + dist_m
                                 if speed_kmh >= 24.0:
-                                    team_metrics[stable_team]["sprints"] = team_metrics[stable_team].get("sprints",
-                                                                                                         0) + 1
+                                    team_metrics[stable_team]["sprints"] += 1
                         last_positions[tid] = (nx, ny)
 
                 team_tag = resolved_names[stable_team] if stable_team in (0, 1) else "Ref/GK"
@@ -609,6 +660,9 @@ class VideoAnalysisPipeline:
                             prev_team, prev_tid, prev_f = last_ball_owner
                             if prev_team == best_team and prev_tid != best_tid and (frame_idx - prev_f) >= int(fps * 0.4):
                                 team_metrics[best_team]["passes"] += 1
+                                if prev_ball_norm is not None and current_ball_norm is not None:
+                                    if abs(current_ball_norm[0] - prev_ball_norm[0]) >= 0.12:
+                                        team_metrics[best_team]["line_breaking_passes"] += 1
                                 if (frame_idx - last_event_frame["pass"]) >= int(fps * 4):
                                     flk = "Stânga" if b_ny < 0.33 else ("Centru" if b_ny < 0.67 else "Dreapta")
                                     timeline_events.append({
@@ -762,9 +816,10 @@ class VideoAnalysisPipeline:
                 "attacking_share_pct": round((tm["attacking_frames"] / total_phase_frames) * 100, 1),
                 "avg_line_height_pct": avg_line_pct,
                 "estimated_passes": tm["passes"],
+                "line_breaking_passes": tm["line_breaking_passes"],
                 "estimated_shots": tm["shots"],
                 "total_distance_km": round(total_dist_m / 1000.0, 2),
-                "sprint_count": tm.get("sprints", 0),
+                "sprint_count": tm["sprints"],
                 "ppda_index": ppda_val,
                 "attacking_distribution_pct": {
                     "left": round((tm["zone_counts"]["left"] / z_total) * 100, 1),
@@ -809,7 +864,6 @@ class VideoAnalysisPipeline:
 
 def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
     metadata_path = os.path.join(session_dir, "tracking_data.json")
-    raw_video_path = os.path.join(session_dir, "raw_swapped.mp4")
     output_video_path = os.path.join(session_dir, "annotated_video.mp4")
 
     with open(metadata_path, "r") as f:
