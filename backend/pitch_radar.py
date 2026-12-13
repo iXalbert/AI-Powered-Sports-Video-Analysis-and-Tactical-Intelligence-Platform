@@ -19,7 +19,18 @@ SUPPORTED_SPORTS = [
     "Tenis de masă / Badminton"
 ]
 
-# Coordonate normalizate [0..1, 0..1] exacte pentru dataset-ul Roboflow football-field-detection-f07vi (v15)
+# Dimensiuni reale în metri (lungime, lățime) pentru fiecare sport suportat
+SPORT_DIMENSIONS_METERS = {
+    "football": (105.0, 68.0),
+    "basketball": (28.0, 15.0),
+    "handball": (40.0, 20.0),
+    "volleyball": (18.0, 9.0),
+    "tennis": (23.77, 10.97),
+    "hockey": (60.0, 30.0),
+    "rugby": (100.0, 70.0),
+}
+
+# Coordonate normalizate [0..1, 0..1] exacte pentru dataset-ul Roboflow football-field-detection-f07vi (32 keypoints)
 SOCCER_PITCH_32_KEYPOINTS_NORM = np.float32([
     [0.0000, 0.0000],   # 0: Colț stânga-sus teren
     [0.0000, 0.2035],   # 1: Exterior stânga-sus careu 16m
@@ -65,6 +76,7 @@ SPORT_KEYPOINT_REGISTRY = {
     "handball": {"model_path": "models/handball_court_keypoints.pt", "keypoints_norm": None},
     "volleyball": {"model_path": "models/volleyball_court_keypoints.pt", "keypoints_norm": None},
     "hockey": {"model_path": "models/hockey_rink_keypoints.pt", "keypoints_norm": None},
+    "rugby": {"model_path": "models/rugby_pitch_keypoints.pt", "keypoints_norm": None},
 }
 
 
@@ -88,7 +100,7 @@ def resolve_sport_key(sport: str) -> str:
 class PitchHomographyMapper:
     """
     Transformă coordonatele pixel din perspectiva camerei TV în coordonate normalizate 2D [0..1, 0..1]
-    pe terenul de joc folosind o matrice de omografie (cv2.getPerspectiveTransform).
+    pe terenul de joc folosind o matrice de homografie H (3x3).
     """
     def __init__(
         self,
@@ -118,16 +130,50 @@ class PitchHomographyMapper:
             [x0, y1]
         ])
         self.H = cv2.getPerspectiveTransform(self.src_corners, self.dst_corners)
+        self.method_used = "static_4point"
 
-    def update_from_frame(self, frame_bgr: np.ndarray) -> list[tuple[int, int]]:
+        # Statistici de calitate per sesiune (Task 1C)
+        self.total_tactical_frames = 0
+        self.valid_homography_frames = 0
+        self.reprojection_errors_px: list[float] = []
+        self.total_mapped_players = 0
+        self.inside_pitch_players = 0
+
+    def update_from_frame(
+        self,
+        frame_bgr: np.ndarray,
+        frame_idx: int | None = None,
+        player_boxes: np.ndarray | None = None
+    ) -> list[tuple[int, int]]:
+        self.total_tactical_frames += 1
+        self.valid_homography_frames += 1
         return []
 
-    def map_point(self, px: float, py: float) -> tuple[float, float]:
+    def map_point_raw(self, px: float, py: float) -> tuple[float, float]:
         pt = np.array([[[px, py]]], dtype=np.float32)
         mapped = cv2.perspectiveTransform(pt, self.H)[0][0]
-        nx = float(np.clip(mapped[0], 0.0, 1.0))
-        ny = float(np.clip(mapped[1], 0.0, 1.0))
+        return float(mapped[0]), float(mapped[1])
+
+    def map_point(self, px: float, py: float) -> tuple[float, float]:
+        rx, ry = self.map_point_raw(px, py)
+        self.total_mapped_players += 1
+        if -0.02 <= rx <= 1.02 and -0.02 <= ry <= 1.02:
+            self.inside_pitch_players += 1
+        nx = float(np.clip(rx, 0.0, 1.0))
+        ny = float(np.clip(ry, 0.0, 1.0))
         return nx, ny
+
+    def get_quality_metrics(self) -> dict:
+        valid_pct = round((self.valid_homography_frames / max(1, self.total_tactical_frames)) * 100.0, 1)
+        inside_pct = round((self.inside_pitch_players / max(1, self.total_mapped_players)) * 100.0, 1)
+        mean_err = round(float(np.mean(self.reprojection_errors_px)), 2) if self.reprojection_errors_px else None
+        return {
+            "homography_method": self.method_used,
+            "valid_homography_pct": valid_pct,
+            "mean_reprojection_error_px": mean_err,
+            "players_inside_pitch_pct": inside_pct,
+            "tactical_frames_evaluated": self.total_tactical_frames,
+        }
 
 
 class InteractiveOpticalFlowMapper(PitchHomographyMapper):
@@ -135,7 +181,7 @@ class InteractiveOpticalFlowMapper(PitchHomographyMapper):
     Calibrare exactă în 4 puncte la orice secundă (calib_frame_idx) — chiar dacă începutul
     videoclipului este un prim-plan cu un jucător.
     Urmărește strict textura statică a terenului (excluzând jucătorii) și propagă homografia
-    atât înainte, cât și înapoi în timp.
+    atât înainte, cât și înapoi în timp, aplicând efectiv matricea precalculată pe fiecare cadru.
     """
     def __init__(
         self,
@@ -165,24 +211,26 @@ class InteractiveOpticalFlowMapper(PitchHomographyMapper):
         self.H_anchor = self.H.copy()
         self.anchor_corners = self.src_corners.copy()
         self.prev_gray = None
-        self.prev_features = None
         self.current_corners = self.src_corners.copy()
         self.precomputed_H: dict[int, np.ndarray] = {}
+        self.method_used = "manual_4point_optical_flow" if track_camera_motion else "manual_4point_static"
 
     def _build_static_pitch_mask(self, gray: np.ndarray, player_boxes: np.ndarray | None = None) -> np.ndarray:
         mask = np.zeros_like(gray)
-        mask[int(self.frame_h * 0.14):int(self.frame_h * 0.96), int(self.frame_w * 0.03):int(self.frame_w * 0.97)] = 255
+        h, w = gray.shape
+        mask[int(h * 0.14):int(h * 0.96), int(w * 0.03):int(w * 0.97)] = 255
         if player_boxes is not None and len(player_boxes) > 0:
+            sx = w / float(self.frame_w)
+            sy = h / float(self.frame_h)
             for box in player_boxes:
-                x1, y1, x2, y2 = map(int, box)
-                cv2.rectangle(mask, (max(0, x1 - 8), max(0, y1 - 8)), (min(self.frame_w, x2 + 8), min(self.frame_h, y2 + 8)), 0, -1)
+                x1 = int(box[0] * sx) - 8
+                y1 = int(box[1] * sy) - 8
+                x2 = int(box[2] * sx) + 8
+                y2 = int(box[3] * sy) + 8
+                cv2.rectangle(mask, (max(0, x1), max(0, y1)), (min(w, x2), min(h, y2)), 0, -1)
         return mask
 
     def _build_line_feature_mask(self, frame_bgr: np.ndarray) -> np.ndarray:
-        """
-        Creează o mască doar pe liniile albe ale terenului (singurele repere cu contrast real),
-        ignorând iarba uniformă și banda de scor de sus.
-        """
         hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
         white_lines = cv2.inRange(hsv, (0, 0, 165), (180, 75, 255))
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
@@ -193,14 +241,19 @@ class InteractiveOpticalFlowMapper(PitchHomographyMapper):
         roi[int(h * 0.14):int(h * 0.96), int(w * 0.03):int(w * 0.97)] = 255
         return cv2.bitwise_and(dilated_lines, roi)
 
-    def _step_optical_flow(self, prev_gray: np.ndarray, curr_gray: np.ndarray, corners: np.ndarray, mask: np.ndarray) -> np.ndarray:
-        feats = cv2.goodFeaturesToTrack(prev_gray, maxCorners=180, qualityLevel=0.02, minDistance=14, mask=mask)
+    def _step_optical_flow(
+        self,
+        prev_gray: np.ndarray,
+        curr_gray: np.ndarray,
+        corners: np.ndarray,
+        mask: np.ndarray
+    ) -> np.ndarray:
+        feats = cv2.goodFeaturesToTrack(prev_gray, maxCorners=200, qualityLevel=0.02, minDistance=14, mask=mask)
         if feats is None or len(feats) < 8:
-            # Fallback pe toată zona terenului dacă nu sunt suficiente linii albe în cadru
             fallback_mask = np.zeros_like(prev_gray)
             h, w = prev_gray.shape
             fallback_mask[int(h * 0.14):int(h * 0.96), int(w * 0.03):int(w * 0.97)] = 255
-            feats = cv2.goodFeaturesToTrack(prev_gray, maxCorners=180, qualityLevel=0.02, minDistance=14, mask=fallback_mask)
+            feats = cv2.goodFeaturesToTrack(prev_gray, maxCorners=200, qualityLevel=0.02, minDistance=14, mask=fallback_mask)
         if feats is None or len(feats) < 8:
             return corners
 
@@ -281,12 +334,43 @@ class InteractiveOpticalFlowMapper(PitchHomographyMapper):
             curr_gray = prev_g
             curr_mask = sampled_mask[k]
 
+    def update_from_frame(
+        self,
+        frame_bgr: np.ndarray,
+        frame_idx: int | None = None,
+        player_boxes: np.ndarray | None = None
+    ) -> list[tuple[int, int]]:
+        self.total_tactical_frames += 1
+        if not self.track_camera_motion:
+            self.H = self.H_anchor.copy()
+            self.valid_homography_frames += 1
+            return []
+
+        # 1. Folosim matricea precalculată bidirecțional pentru frame_idx
+        if frame_idx is not None and self.precomputed_H:
+            nearest_k = min(self.precomputed_H.keys(), key=lambda k: abs(k - frame_idx))
+            if abs(nearest_k - frame_idx) <= 5:
+                self.H = self.precomputed_H[nearest_k].copy()
+                self.valid_homography_frames += 1
+                return []
+
+        # 2. Fallback online Optical Flow cu mascarea jucătorilor
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        if self.prev_gray is not None:
+            mask = self._build_static_pitch_mask(self.prev_gray, player_boxes)
+            self.current_corners = self._step_optical_flow(self.prev_gray, gray, self.current_corners, mask)
+            self.H = cv2.getPerspectiveTransform(self.current_corners, self.dst_corners)
+        self.prev_gray = gray
+        self.valid_homography_frames += 1
+        return []
+
+
 class AutoPitchHomographyMapper(PitchHomographyMapper):
     """
     Calculează dinamic matricea de homografie H multi-sport cadru-cu-cadru folosind:
-    1) Modelul YOLOv8-pose specific sportului (din SPORT_KEYPOINT_REGISTRY) la imgsz=1280 + RANSAC
-       + verificare de orientare + netezire EMA.
-    2) Fallback geometric adaptat suprafeței de joc (gazon / parchet / gheață).
+    1) Modelul YOLOv8-pose specific sportului (din SPORT_KEYPOINT_REGISTRY) + RANSAC + filtrare eroare reproiecție + EMA.
+    2) Fallback online Optical Flow din ultima homografie validă atunci când unele marcaje ies temporar din cadru.
+    3) Fallback geometric adaptat suprafeței de joc (când modelul .pt de keypoints nu este disponibil).
     """
     def __init__(
         self,
@@ -296,7 +380,8 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
         keypoint_model_path: str | None = None,
         device: str = "cpu",
         conf_threshold: float = 0.28,
-        ema_alpha: float = 0.25,
+        ema_alpha: float = 0.30,
+        max_reproj_error_px: float = 22.0,
         **fallback_kwargs
     ):
         super().__init__(frame_w=frame_w, frame_h=frame_h, **fallback_kwargs)
@@ -305,8 +390,10 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
         self.device = device
         self.conf_threshold = conf_threshold
         self.ema_alpha = ema_alpha
+        self.max_reproj_error_px = max_reproj_error_px
         self.has_dynamic_lock = False
         self.last_valid_H = self.H.copy()
+        self.prev_gray_flow = None
 
         reg = SPORT_KEYPOINT_REGISTRY.get(self.sport_key, {})
         model_path = keypoint_model_path or reg.get("model_path", "")
@@ -322,11 +409,31 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
             )
             else None
         )
+        self.method_used = "ai_keypoints_ransac" if self.kp_model is not None else "heuristic_surface_fallback"
+
+    def _compute_reprojection_error_px(
+        self,
+        H_img_to_pitch: np.ndarray,
+        src_pts: np.ndarray,
+        dst_pts: np.ndarray
+    ) -> float:
+        try:
+            H_inv = np.linalg.inv(H_img_to_pitch)
+        except np.linalg.LinAlgError:
+            return 9999.0
+        reproj = cv2.perspectiveTransform(dst_pts.reshape(-1, 1, 2), H_inv).reshape(-1, 2)
+        errs = np.linalg.norm(src_pts - reproj, axis=1)
+        return float(np.mean(errs))
 
     def _is_valid_homography(self, H_cand: np.ndarray) -> bool:
         if H_cand is None or abs(H_cand[2, 2]) < 1e-6:
             return False
         H_norm = H_cand / H_cand[2, 2]
+        # Verificăm determinantul submatricei afine (evităm matrici singulare sau oglindite)
+        det_aff = float(np.linalg.det(H_norm[:2, :2]))
+        if abs(det_aff) < 1e-8 or abs(det_aff) > 1.0:
+            return False
+
         test_pts = np.array([
             [[self.frame_w * 0.25, self.frame_h * 0.55]],
             [[self.frame_w * 0.75, self.frame_h * 0.55]],
@@ -334,12 +441,79 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
             [[self.frame_w * 0.50, self.frame_h * 0.80]],
         ], dtype=np.float32)
         mapped = cv2.perspectiveTransform(test_pts, H_norm).reshape(-1, 2)
-        if mapped[1][0] <= mapped[0][0] + 0.05:
+        if mapped[1][0] <= mapped[0][0] + 0.04:
             return False
-        if mapped[3][1] <= mapped[2][1] + 0.05:
+        if mapped[3][1] <= mapped[2][1] + 0.04:
             return False
-        cx_m, cy_m = (mapped[0][0] + mapped[1][0]) * 0.5, (mapped[2][1] + mapped[3][1]) * 0.5
-        return (-0.25 <= cx_m <= 1.25) and (-0.25 <= cy_m <= 1.25)
+        cx_m = (mapped[0][0] + mapped[1][0]) * 0.5
+        cy_m = (mapped[2][1] + mapped[3][1]) * 0.5
+        return (-0.30 <= cx_m <= 1.30) and (-0.30 <= cy_m <= 1.30)
+
+    def _propagate_last_H_via_optical_flow(
+        self,
+        frame_bgr: np.ndarray,
+        player_boxes: np.ndarray | None = None
+    ) -> bool:
+        """Propagă ultima homografie validă folosind mișcarea camerei pe gazon (excluzând jucătorii)."""
+        small = cv2.resize(frame_bgr, (480, max(160, int(self.frame_h * (480.0 / self.frame_w)))))
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        if self.prev_gray_flow is None:
+            self.prev_gray_flow = gray
+            return False
+
+        mask = np.zeros_like(gray)
+        sh, sw = gray.shape
+        mask[int(sh * 0.14):int(sh * 0.96), int(sw * 0.03):int(sw * 0.97)] = 255
+        if player_boxes is not None and len(player_boxes) > 0:
+            sx = sw / float(self.frame_w)
+            sy = sh / float(self.frame_h)
+            for b in player_boxes:
+                cv2.rectangle(
+                    mask,
+                    (max(0, int(b[0] * sx) - 6), max(0, int(b[1] * sy) - 6)),
+                    (min(sw, int(b[2] * sx) + 6), min(sh, int(b[3] * sy) + 6)),
+                    0,
+                    -1,
+                )
+
+        feats = cv2.goodFeaturesToTrack(self.prev_gray_flow, maxCorners=150, qualityLevel=0.02, minDistance=14, mask=mask)
+        if feats is None or len(feats) < 8:
+            self.prev_gray_flow = gray
+            return False
+
+        nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.prev_gray_flow, gray, feats, None, winSize=(21, 21), maxLevel=3)
+        self.prev_gray_flow = gray
+        if nxt is None or st is None:
+            return False
+
+        good_old = feats[st.flatten() == 1]
+        good_new = nxt[st.flatten() == 1]
+        if len(good_old) < 8:
+            return False
+
+        M_aff, _ = cv2.estimateAffinePartial2D(good_old, good_new, method=cv2.RANSAC, ransacReprojThreshold=2.5)
+        if M_aff is None:
+            return False
+
+        # Convertim transformarea afină din rezoluția redusă în rezoluția nativă a cadrului
+        sx = self.frame_w / float(sw)
+        sy = self.frame_h / float(sh)
+        M_full = np.array([
+            [M_aff[0, 0], M_aff[0, 1] * (sx / sy), M_aff[0, 2] * sx],
+            [M_aff[1, 0] * (sy / sx), M_aff[1, 1], M_aff[1, 2] * sy],
+            [0.0, 0.0, 1.0]
+        ], dtype=np.float32)
+
+        try:
+            H_prop = self.last_valid_H @ np.linalg.inv(M_full)
+            if self._is_valid_homography(H_prop):
+                H_prop = H_prop / H_prop[2, 2]
+                self.H = H_prop
+                self.last_valid_H = H_prop.copy()
+                return True
+        except np.linalg.LinAlgError:
+            pass
+        return False
 
     def _build_surface_mask(self, hsv: np.ndarray) -> np.ndarray:
         if self.sport_key == "hockey":
@@ -434,14 +608,21 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
             H_new = H_new / H_new[2, 2]
             if not self.has_dynamic_lock:
                 self.H = H_new
-                self.has_dynamic_lock = True
             else:
                 self.H = (1.0 - self.ema_alpha) * self.H + self.ema_alpha * H_new
             self.last_valid_H = self.H.copy()
 
         return []
 
-    def update_from_frame(self, frame_bgr: np.ndarray) -> list[tuple[int, int]]:
+    def update_from_frame(
+        self,
+        frame_bgr: np.ndarray,
+        frame_idx: int | None = None,
+        player_boxes: np.ndarray | None = None
+    ) -> list[tuple[int, int]]:
+        self.total_tactical_frames += 1
+
+        # 1. Calea principală: Detecție automată Keypoints (YOLOv8-pose) + RANSAC + Validare Reproiecție + EMA
         if self.kp_model is not None and self.target_keypoints_norm is not None:
             res = self.kp_model(frame_bgr, imgsz=1280, conf=self.conf_threshold, device=self.device, verbose=False)[0]
             if res.keypoints is not None and res.keypoints.xy is not None and len(res.keypoints.xy) > 0:
@@ -465,21 +646,32 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
                 if len(src_list) >= 4:
                     src_pts = np.float32(src_list)
                     dst_pts = np.float32(dst_list)
-                    H_new, _ = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 6.0)
+                    H_new, _ = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
                     if self._is_valid_homography(H_new):
                         H_new = H_new / H_new[2, 2]
-                        if not self.has_dynamic_lock:
-                            self.H = H_new
-                            self.has_dynamic_lock = True
-                        else:
-                            self.H = (1.0 - self.ema_alpha) * self.H + self.ema_alpha * H_new
-                        self.last_valid_H = self.H.copy()
-                        return detected_pixels
+                        err_px = self._compute_reprojection_error_px(H_new, src_pts, dst_pts)
+                        if err_px <= self.max_reproj_error_px:
+                            self.reprojection_errors_px.append(err_px)
+                            if not self.has_dynamic_lock:
+                                self.H = H_new
+                                self.has_dynamic_lock = True
+                            else:
+                                self.H = (1.0 - self.ema_alpha) * self.H + self.ema_alpha * H_new
+                            self.last_valid_H = self.H.copy()
+                            self.valid_homography_frames += 1
+                            small_g = cv2.resize(frame_bgr, (480, max(160, int(self.frame_h * (480.0 / self.frame_w)))))
+                            self.prev_gray_flow = cv2.cvtColor(small_g, cv2.COLOR_BGR2GRAY)
+                            return detected_pixels
 
+        # 2. Fallback intermediar: propagare prin Optical Flow din ultima homografie validă
         if self.has_dynamic_lock and self.kp_model is not None:
-            self.H = self.last_valid_H.copy()
+            if self._propagate_last_H_via_optical_flow(frame_bgr, player_boxes):
+                self.valid_homography_frames += 1
+            else:
+                self.H = self.last_valid_H.copy()
             return []
 
+        # 3. Fallback geometric când modelul .pt de keypoints nu este prezent
         return self._estimate_court_from_lines(frame_bgr)
 
 
