@@ -1,5 +1,17 @@
 const DEFAULT_API_URL = "http://127.0.0.1:8000";
 
+// Bypass automat pentru pagina de reminder LocalTunnel (previne eroarea HTTP 511)
+const _origFetch = window.fetch.bind(window);
+window.fetch = (input, init = {}) => {
+  const url = typeof input === "string" ? input : input?.url || "";
+  if (url.includes(".loca.lt")) {
+    const headers = new Headers(init.headers || {});
+    headers.set("bypass-tunnel-reminder", "true");
+    init = { ...init, headers };
+  }
+  return _origFetch(input, init);
+};
+
 export function getApiUrl() {
   return (localStorage.getItem("tacticai_api_url") || DEFAULT_API_URL).replace(/\/+$/, "");
 }
