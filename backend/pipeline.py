@@ -833,6 +833,7 @@ class VideoAnalysisPipeline:
             "sport": sport,
             "scoreboard_detected": scoreboard_detected_meta,
             "event_labels": ev_labels,
+            "radar_quality": mapper.get_quality_metrics(),
             "video_info": {
                 "width": video_info.width,
                 "height": video_info.height,
