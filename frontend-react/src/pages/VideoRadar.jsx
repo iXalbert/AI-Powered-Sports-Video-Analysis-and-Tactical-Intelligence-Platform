@@ -430,20 +430,72 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
             </span>
           </div>
 
-          {/* Interactive SVG Pitch */}
+          {/* Interactive Multi-Sport SVG Pitch */}
           <div className="relative w-full aspect-video bg-[#0B1322] rounded-xl border border-gray-800 overflow-hidden p-2">
             <svg viewBox="0 0 105 68" className="w-full h-full">
-              {/* Outer Pitch & Lines */}
-              <rect x="2" y="2" width="101" height="64" fill="#0D1729" stroke="#334155" strokeWidth="0.5" />
-              <line x1="52.5" y1="2" x2="52.5" y2="66" stroke="#334155" strokeWidth="0.5" />
-              <circle cx="52.5" cy="34" r="9.15" fill="none" stroke="#334155" strokeWidth="0.5" />
-              <circle cx="52.5" cy="34" r="0.6" fill="#64748B" />
-
-              {/* Left & Right Penalty Boxes */}
-              <rect x="2" y="13.84" width="16.5" height="40.32" fill="none" stroke="#334155" strokeWidth="0.5" />
-              <rect x="2" y="24.84" width="5.5" height="18.32" fill="none" stroke="#334155" strokeWidth="0.5" />
-              <rect x="86.5" y="13.84" width="16.5" height="40.32" fill="none" stroke="#334155" strokeWidth="0.5" />
-              <rect x="97.5" y="24.84" width="5.5" height="18.32" fill="none" stroke="#334155" strokeWidth="0.5" />
+              {(() => {
+                const sp = (activeSessionData?.sport || "Fotbal").toLowerCase();
+                if (sp.includes("handbal") || sp.includes("handball")) {
+                  return (
+                    <>
+                      <rect x="2" y="2" width="101" height="64" fill="#132A4A" stroke="#60A5FA" strokeWidth="0.6" />
+                      <line x1="52.5" y1="2" x2="52.5" y2="66" stroke="#93C5FD" strokeWidth="0.5" />
+                      <circle cx="52.5" cy="34" r="2.2" fill="none" stroke="#93C5FD" strokeWidth="0.5" />
+                      {/* Semicercuri 6m (solid) si 9m (punctat) */}
+                      <path d="M 2,16 A 18,18 0 0,1 2,52" fill="rgba(59,130,246,0.18)" stroke="#E2E8F0" strokeWidth="0.6" />
+                      <path d="M 103,16 A 18,18 0 0,0 103,52" fill="rgba(59,130,246,0.18)" stroke="#E2E8F0" strokeWidth="0.6" />
+                      <path d="M 2,9 A 25,25 0 0,1 2,59" fill="none" stroke="#93C5FD" strokeWidth="0.45" strokeDasharray="1.5,1.2" />
+                      <path d="M 103,9 A 25,25 0 0,0 103,59" fill="none" stroke="#93C5FD" strokeWidth="0.45" strokeDasharray="1.5,1.2" />
+                    </>
+                  );
+                }
+                if (sp.includes("baschet") || sp.includes("basketball")) {
+                  return (
+                    <>
+                      <rect x="2" y="2" width="101" height="64" fill="#3B2314" stroke="#F59E0B" strokeWidth="0.6" />
+                      <line x1="52.5" y1="2" x2="52.5" y2="66" stroke="#FBBF24" strokeWidth="0.5" />
+                      <circle cx="52.5" cy="34" r="6.5" fill="none" stroke="#FBBF24" strokeWidth="0.5" />
+                      <rect x="2" y="22" width="19" height="24" fill="rgba(245,158,11,0.16)" stroke="#FBBF24" strokeWidth="0.5" />
+                      <rect x="84" y="22" width="19" height="24" fill="rgba(245,158,11,0.16)" stroke="#FBBF24" strokeWidth="0.5" />
+                      <path d="M 2,9 A 26,26 0 0,1 2,59" fill="none" stroke="#FDE68A" strokeWidth="0.55" />
+                      <path d="M 103,9 A 26,26 0 0,0 103,59" fill="none" stroke="#FDE68A" strokeWidth="0.55" />
+                    </>
+                  );
+                }
+                if (sp.includes("volei") || sp.includes("volleyball") || sp.includes("tenis") || sp.includes("tennis")) {
+                  return (
+                    <>
+                      <rect x="2" y="2" width="101" height="64" fill="#172B4D" stroke="#94A3B8" strokeWidth="0.6" />
+                      <line x1="52.5" y1="1" x2="52.5" y2="67" stroke="#38BDF8" strokeWidth="0.9" strokeDasharray="1.5,1" />
+                      <line x1="35" y1="2" x2="35" y2="66" stroke="#64748B" strokeWidth="0.45" />
+                      <line x1="70" y1="2" x2="70" y2="66" stroke="#64748B" strokeWidth="0.45" />
+                    </>
+                  );
+                }
+                if (sp.includes("hochei") || sp.includes("hockey")) {
+                  return (
+                    <>
+                      <rect x="2" y="2" width="101" height="64" rx="8" fill="#E2E8F0" stroke="#38BDF8" strokeWidth="0.7" />
+                      <line x1="52.5" y1="2" x2="52.5" y2="66" stroke="#EF4444" strokeWidth="0.7" />
+                      <line x1="36" y1="2" x2="36" y2="66" stroke="#2563EB" strokeWidth="0.6" />
+                      <line x1="69" y1="2" x2="69" y2="66" stroke="#2563EB" strokeWidth="0.6" />
+                      <circle cx="52.5" cy="34" r="7.5" fill="none" stroke="#2563EB" strokeWidth="0.5" />
+                    </>
+                  );
+                }
+                return (
+                  <>
+                    <rect x="2" y="2" width="101" height="64" fill="#0D1729" stroke="#334155" strokeWidth="0.5" />
+                    <line x1="52.5" y1="2" x2="52.5" y2="66" stroke="#334155" strokeWidth="0.5" />
+                    <circle cx="52.5" cy="34" r="9.15" fill="none" stroke="#334155" strokeWidth="0.5" />
+                    <circle cx="52.5" cy="34" r="0.6" fill="#64748B" />
+                    <rect x="2" y="13.84" width="16.5" height="40.32" fill="none" stroke="#334155" strokeWidth="0.5" />
+                    <rect x="2" y="24.84" width="5.5" height="18.32" fill="none" stroke="#334155" strokeWidth="0.5" />
+                    <rect x="86.5" y="13.84" width="16.5" height="40.32" fill="none" stroke="#334155" strokeWidth="0.5" />
+                    <rect x="97.5" y="24.84" width="5.5" height="18.32" fill="none" stroke="#334155" strokeWidth="0.5" />
+                  </>
+                );
+              })()}
 
               {/* Convex Hull Team A */}
               {toggles.boxes && hullA.length >= 3 && (
