@@ -66,17 +66,19 @@ SOCCER_PITCH_32_KEYPOINTS_NORM = np.float32([
     [0.5871, 0.5000],   # 31: Cerc median extremitate dreapta
 ])
 
+from generate_synthetic_courts import COURT_KEYPOINTS_NORM
+
 SPORT_KEYPOINT_REGISTRY = {
     "football": {
         "model_path": "models/football_pitch_keypoints.pt",
         "keypoints_norm": SOCCER_PITCH_32_KEYPOINTS_NORM,
     },
-    "basketball": {"model_path": "models/basketball_court_keypoints.pt", "keypoints_norm": None},
-    "tennis": {"model_path": "models/tennis_court_keypoints.pt", "keypoints_norm": None},
-    "handball": {"model_path": "models/handball_court_keypoints.pt", "keypoints_norm": None},
-    "volleyball": {"model_path": "models/volleyball_court_keypoints.pt", "keypoints_norm": None},
-    "hockey": {"model_path": "models/hockey_rink_keypoints.pt", "keypoints_norm": None},
-    "rugby": {"model_path": "models/rugby_pitch_keypoints.pt", "keypoints_norm": None},
+    "basketball": {"model_path": "models/basketball_court_keypoints.pt", "keypoints_norm": COURT_KEYPOINTS_NORM["basketball"]},
+    "tennis": {"model_path": "models/tennis_court_keypoints.pt", "keypoints_norm": COURT_KEYPOINTS_NORM["tennis"]},
+    "handball": {"model_path": "models/handball_court_keypoints.pt", "keypoints_norm": COURT_KEYPOINTS_NORM["handball"]},
+    "volleyball": {"model_path": "models/volleyball_court_keypoints.pt", "keypoints_norm": COURT_KEYPOINTS_NORM["volleyball"]},
+    "hockey": {"model_path": "models/hockey_rink_keypoints.pt", "keypoints_norm": COURT_KEYPOINTS_NORM["hockey"]},
+    "rugby": {"model_path": "models/rugby_pitch_keypoints.pt", "keypoints_norm": COURT_KEYPOINTS_NORM["rugby"]},
 }
 
 

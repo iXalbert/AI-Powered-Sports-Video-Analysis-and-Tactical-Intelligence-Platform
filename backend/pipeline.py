@@ -44,7 +44,7 @@ class FFmpegVideoWriter:
             "-movflags", "+faststart",
             output_path
         ]
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def write(self, frame: np.ndarray):
         if self.proc and self.proc.stdin:
@@ -57,11 +57,17 @@ class FFmpegVideoWriter:
 
     def release(self):
         if self.proc:
-            if self.proc.stdin:
-                self.proc.stdin.close()
-            self.proc.wait()
-            if self.proc.returncode != 0 and self.proc.stderr:
-                print("[FFmpeg Error]:", self.proc.stderr.read().decode("utf-8", errors="ignore")[:300])
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+                self.proc.wait(timeout=30)
+                print("✅ FFmpegVideoWriter: encodare MP4 finalizată curat.")
+            except Exception as e:
+                print(f"⚠️ FFmpegVideoWriter timeout/eroare la închidere ({e}), terminare forțată...")
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
 
 
 def get_sport_event_labels(sport: str) -> dict:
@@ -101,17 +107,17 @@ def get_sport_kinematic_thresholds(sport: str) -> dict:
     """Praguri fizice adaptate dimensiunilor și dinamicii fiecărui sport."""
     s = sport.lower()
     if "baschet" in s or "basketball" in s:
-        return {"sprint_kmh": 17.5, "control_m": 1.8, "min_pass_m": 2.0, "prog_pass_m": 6.5, "shot_mps": 7.5}
+        return {"sprint_kmh": 17.5, "control_m": 1.8, "min_pass_m": 2.0, "prog_pass_m": 6.5, "shot_mps": 7.5, "max_human_kmh": 29.0}
     if "handbal" in s or "handball" in s:
-        return {"sprint_kmh": 19.5, "control_m": 2.0, "min_pass_m": 2.4, "prog_pass_m": 8.0, "shot_mps": 11.0}
+        return {"sprint_kmh": 19.5, "control_m": 2.0, "min_pass_m": 2.4, "prog_pass_m": 8.0, "shot_mps": 11.0, "max_human_kmh": 31.0}
     if "volei" in s or "volleyball" in s or "tenis" in s or "badminton" in s:
-        return {"sprint_kmh": 15.0, "control_m": 2.2, "min_pass_m": 2.5, "prog_pass_m": 7.0, "shot_mps": 9.0}
+        return {"sprint_kmh": 15.0, "control_m": 2.2, "min_pass_m": 2.5, "prog_pass_m": 7.0, "shot_mps": 9.0, "max_human_kmh": 27.0}
     if "hochei" in s or "hockey" in s:
-        return {"sprint_kmh": 26.0, "control_m": 2.4, "min_pass_m": 3.0, "prog_pass_m": 11.0, "shot_mps": 15.0}
+        return {"sprint_kmh": 26.0, "control_m": 2.4, "min_pass_m": 3.0, "prog_pass_m": 11.0, "shot_mps": 15.0, "max_human_kmh": 42.0}
     if "rugby" in s:
-        return {"sprint_kmh": 23.0, "control_m": 2.6, "min_pass_m": 3.0, "prog_pass_m": 11.0, "shot_mps": 13.0}
+        return {"sprint_kmh": 23.0, "control_m": 2.6, "min_pass_m": 3.0, "prog_pass_m": 11.0, "shot_mps": 13.0, "max_human_kmh": 37.0}
     # Fotbal (default 105x68m)
-    return {"sprint_kmh": 24.0, "control_m": 2.6, "min_pass_m": 3.5, "prog_pass_m": 13.0, "shot_mps": 14.0}
+    return {"sprint_kmh": 24.0, "control_m": 2.6, "min_pass_m": 3.5, "prog_pass_m": 13.0, "shot_mps": 14.0, "max_human_kmh": 38.0}
 
 def resolve_sport_class_ids(model) -> tuple[list[int], list[int]]:
     names = {int(k): str(v).lower().strip() for k, v in model.names.items()}

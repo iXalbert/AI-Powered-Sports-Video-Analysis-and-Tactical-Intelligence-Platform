@@ -58,7 +58,7 @@ def generate_tactical_report(
         return _build_deterministic_fallback_report(stats)
 
     try:
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=api_key, http_options={"timeout": 15000})
 
         compact_stats = {
             "sport": sport or stats.get("sport"),
@@ -119,7 +119,7 @@ def answer_tactical_question(question: str, stats: dict, report: dict | None = N
         )
 
     try:
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=api_key, http_options={"timeout": 15000})
         context = {
             "sport": stats.get("sport"),
             "radar_quality": stats.get("radar_quality"),
