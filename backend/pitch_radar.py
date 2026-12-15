@@ -380,7 +380,7 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
         keypoint_model_path: str | None = None,
         device: str = "cpu",
         conf_threshold: float = 0.28,
-        ema_alpha: float = 0.30,
+        ema_alpha: float = 0.55,
         max_reproj_error_px: float = 22.0,
         **fallback_kwargs
     ):
@@ -398,6 +398,7 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
         reg = SPORT_KEYPOINT_REGISTRY.get(self.sport_key, {})
         model_path = keypoint_model_path or reg.get("model_path", "")
         self.target_keypoints_norm = reg.get("keypoints_norm")
+        self.pitch_length_m, self.pitch_width_m = reg.get("pitch_dims_m", (105.0, 68.0))
 
         self.kp_model = (
             YOLO(model_path)
@@ -622,9 +623,10 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
     ) -> list[tuple[int, int]]:
         self.total_tactical_frames += 1
 
-        # 1. Calea principală: Detecție automată Keypoints (YOLOv8-pose) + RANSAC + Validare Reproiecție + EMA
+        # 1. Calea principală: Detecție automată Keypoints (YOLOv8-pose) + RANSAC în metri + Validare Inlieri + EMA
         if self.kp_model is not None and self.target_keypoints_norm is not None:
-            res = self.kp_model(frame_bgr, imgsz=1280, conf=self.conf_threshold, device=self.device, verbose=False)[0]
+            kp_conf_min = max(self.conf_threshold, 0.35)
+            res = self.kp_model(frame_bgr, imgsz=640, conf=0.25, device=self.device, verbose=False)[0]
             if res.keypoints is not None and res.keypoints.xy is not None and len(res.keypoints.xy) > 0:
                 xy = res.keypoints.xy[0].cpu().numpy()
                 confs = (
@@ -638,7 +640,11 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
 
                 for idx in range(max_kps):
                     px, py = float(xy[idx][0]), float(xy[idx][1])
-                    if confs[idx] >= self.conf_threshold and px > 2.0 and py > 2.0:
+                    if (
+                        confs[idx] >= kp_conf_min
+                        and 4.0 <= px <= (self.frame_w - 4.0)
+                        and 4.0 <= py <= (self.frame_h - 4.0)
+                    ):
                         src_list.append([px, py])
                         dst_list.append(self.target_keypoints_norm[idx])
                         detected_pixels.append((int(px), int(py)))
@@ -646,22 +652,30 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
                 if len(src_list) >= 4:
                     src_pts = np.float32(src_list)
                     dst_pts = np.float32(dst_list)
-                    H_new, _ = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
-                    if self._is_valid_homography(H_new):
-                        H_new = H_new / H_new[2, 2]
-                        err_px = self._compute_reprojection_error_px(H_new, src_pts, dst_pts)
-                        if err_px <= self.max_reproj_error_px:
-                            self.reprojection_errors_px.append(err_px)
-                            if not self.has_dynamic_lock:
-                                self.H = H_new
-                                self.has_dynamic_lock = True
-                            else:
-                                self.H = (1.0 - self.ema_alpha) * self.H + self.ema_alpha * H_new
-                            self.last_valid_H = self.H.copy()
-                            self.valid_homography_frames += 1
-                            small_g = cv2.resize(frame_bgr, (480, max(160, int(self.frame_h * (480.0 / self.frame_w)))))
-                            self.prev_gray_flow = cv2.cvtColor(small_g, cv2.COLOR_BGR2GRAY)
-                            return detected_pixels
+                    scale_m = np.array([getattr(self, 'pitch_length_m', 105.0), getattr(self, 'pitch_width_m', 68.0)], dtype=np.float32)
+                    dst_m = dst_pts * scale_m
+                    H_m, inlier_mask = cv2.findHomography(src_pts, dst_m, cv2.RANSAC, 2.5)
+                    if H_m is not None and inlier_mask is not None:
+                        inliers = inlier_mask.ravel().astype(bool)
+                        if int(np.sum(inliers)) >= 4:
+                            S_inv = np.diag([1.0 / getattr(self, 'pitch_length_m', 105.0), 1.0 / getattr(self, 'pitch_width_m', 68.0), 1.0]).astype(np.float32)
+                            H_new = S_inv @ H_m
+                            if self._is_valid_homography(H_new):
+                                H_new = H_new / H_new[2, 2]
+                                err_px = self._compute_reprojection_error_px(H_new, src_pts[inliers], dst_pts[inliers])
+                                if err_px <= self.max_reproj_error_px:
+                                    self.reprojection_errors_px.append(err_px)
+                                    if not self.has_dynamic_lock:
+                                        self.H = H_new
+                                        self.has_dynamic_lock = True
+                                    else:
+                                        self.H = (1.0 - self.ema_alpha) * self.H + self.ema_alpha * H_new
+                                    self.last_valid_H = self.H.copy()
+                                    self.valid_homography_frames += 1
+                                    small_g = cv2.resize(frame_bgr, (480, max(160, int(self.frame_h * (480.0 / self.frame_w)))))
+                                    self.prev_gray_flow = cv2.cvtColor(small_g, cv2.COLOR_BGR2GRAY)
+                                    inlier_pixels = [detected_pixels[i] for i, ok in enumerate(inliers) if ok]
+                                    return inlier_pixels
 
         # 2. Fallback intermediar: propagare prin Optical Flow din ultima homografie validă
         if self.has_dynamic_lock and self.kp_model is not None:
@@ -866,3 +880,22 @@ def generate_2d_tactical_pitch_map(
     plt.tight_layout()
     plt.savefig(save_path, dpi=150)
     plt.close()
+
+def filter_ball_outlier(
+    prev_norm: tuple[float, float] | None,
+    curr_norm: tuple[float, float] | None,
+    pitch_length_m: float = 105.0,
+    pitch_width_m: float = 68.0,
+    max_step_m: float = 5.5,
+) -> tuple[float, float] | None:
+    """Ignoră detecțiile false ale mingii care sar nerealist (>5.5m într-un cadru) pe radarul 2D."""
+    if curr_norm is None:
+        return None
+    if prev_norm is None:
+        return curr_norm
+    dx = (curr_norm[0] - prev_norm[0]) * pitch_length_m
+    dy = (curr_norm[1] - prev_norm[1]) * pitch_width_m
+    dist_m = float(np.hypot(dx, dy))
+    if dist_m > max_step_m:
+        return prev_norm
+    return curr_norm
