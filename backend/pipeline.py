@@ -96,6 +96,23 @@ def get_sport_pitch_dimensions(sport: str) -> tuple[float, float]:
     return (105.0, 68.0)
 
 
+
+def get_sport_kinematic_thresholds(sport: str) -> dict:
+    """Praguri fizice adaptate dimensiunilor și dinamicii fiecărui sport."""
+    s = sport.lower()
+    if "baschet" in s or "basketball" in s:
+        return {"sprint_kmh": 17.5, "control_m": 1.8, "min_pass_m": 2.0, "prog_pass_m": 6.5, "shot_mps": 7.5}
+    if "handbal" in s or "handball" in s:
+        return {"sprint_kmh": 19.5, "control_m": 2.0, "min_pass_m": 2.4, "prog_pass_m": 8.0, "shot_mps": 11.0}
+    if "volei" in s or "volleyball" in s or "tenis" in s or "badminton" in s:
+        return {"sprint_kmh": 15.0, "control_m": 2.2, "min_pass_m": 2.5, "prog_pass_m": 7.0, "shot_mps": 9.0}
+    if "hochei" in s or "hockey" in s:
+        return {"sprint_kmh": 26.0, "control_m": 2.4, "min_pass_m": 3.0, "prog_pass_m": 11.0, "shot_mps": 15.0}
+    if "rugby" in s:
+        return {"sprint_kmh": 23.0, "control_m": 2.6, "min_pass_m": 3.0, "prog_pass_m": 11.0, "shot_mps": 13.0}
+    # Fotbal (default 105x68m)
+    return {"sprint_kmh": 24.0, "control_m": 2.6, "min_pass_m": 3.5, "prog_pass_m": 13.0, "shot_mps": 14.0}
+
 def resolve_sport_class_ids(model) -> tuple[list[int], list[int]]:
     names = {int(k): str(v).lower().strip() for k, v in model.names.items()}
     player_ids = [
@@ -420,6 +437,7 @@ class VideoAnalysisPipeline:
         clean_id_map = {}
         last_positions = {}
         pitch_len_m, pitch_wid_m = get_sport_pitch_dimensions(sport)
+        kin_cfg = get_sport_kinematic_thresholds(sport)
         dt_sec = frame_stride / max(1.0, fps)
 
         ball_detections_count = 0
@@ -655,34 +673,49 @@ class VideoAnalysisPipeline:
                     best_d, best_team, best_tid, b_nx, b_ny = candidates[0]
                     att_id = best_team
 
-                    if best_d < 75.0 and best_tid is not None:
+                    # Distanță reală în metri pe terenul 2D între jucător și minge (independentă de rezoluția video)
+                    dist_ball_player_m = 99.0
+                    if current_ball_norm is not None:
+                        dist_ball_player_m = float(np.hypot(
+                            (b_nx - current_ball_norm[0]) * pitch_len_m,
+                            (b_ny - current_ball_norm[1]) * pitch_wid_m
+                        ))
+                    has_ball_control = (dist_ball_player_m <= kin_cfg['control_m']) or (best_d < max(45.0, video_info.width * 0.042))
+
+                    if has_ball_control and best_tid is not None:
                         if last_ball_owner is not None:
-                            prev_team, prev_tid, prev_f = last_ball_owner
-                            if prev_team == best_team and prev_tid != best_tid and (frame_idx - prev_f) >= int(fps * 0.4):
-                                team_metrics[best_team]["passes"] += 1
-                                if prev_ball_norm is not None and current_ball_norm is not None:
-                                    if abs(current_ball_norm[0] - prev_ball_norm[0]) >= 0.12:
+                            prev_team, prev_tid, prev_f, prev_ox, prev_oy = last_ball_owner
+                            if prev_team == best_team and prev_tid != best_tid and (frame_idx - prev_f) >= int(fps * 0.45):
+                                pass_dist_m = float(np.hypot((b_nx - prev_ox) * pitch_len_m, (b_ny - prev_oy) * pitch_wid_m))
+                                if pass_dist_m >= kin_cfg['min_pass_m']:
+                                    team_metrics[best_team]["passes"] += 1
+                                    long_gain_m = abs(b_nx - prev_ox) * pitch_len_m
+                                    if long_gain_m >= kin_cfg['prog_pass_m'] or pass_dist_m >= (kin_cfg['prog_pass_m'] * 1.35):
                                         team_metrics[best_team]["line_breaking_passes"] += 1
-                                if (frame_idx - last_event_frame["pass"]) >= int(fps * 4):
-                                    flk = "Stânga" if b_ny < 0.33 else ("Centru" if b_ny < 0.67 else "Dreapta")
-                                    timeline_events.append({
-                                        "event_id": len(timeline_events) + 1,
-                                        "event_type": ev_labels["pass"],
-                                        "frame_index": frame_idx,
-                                        "timestamp_sec": ts_sec,
-                                        "attacking_team": resolved_names[best_team],
-                                        "defending_team": resolved_names[1 - best_team],
-                                        "flank": flk,
-                                        "players_count": len(team_norm_x[0]) + len(team_norm_x[1]),
-                                        "label": f"{ev_labels['pass']} ({ts_sec}s) — {resolved_names[best_team]} pe {flk}"
-                                    })
-                                    last_event_frame["pass"] = frame_idx
-                        last_ball_owner = (best_team, best_tid, frame_idx)
+                                    if (frame_idx - last_event_frame["pass"]) >= int(fps * 3.5):
+                                        flk = "Stânga" if b_ny < 0.33 else ("Centru" if b_ny < 0.67 else "Dreapta")
+                                        timeline_events.append({
+                                            "event_id": len(timeline_events) + 1,
+                                            "event_type": ev_labels["pass"],
+                                            "frame_index": frame_idx,
+                                            "timestamp_sec": ts_sec,
+                                            "attacking_team": resolved_names[best_team],
+                                            "defending_team": resolved_names[1 - best_team],
+                                            "flank": flk,
+                                            "players_count": len(team_norm_x[0]) + len(team_norm_x[1]),
+                                            "label": f"{ev_labels['pass']} ({ts_sec}s, {round(pass_dist_m, 1)}m) — {resolved_names[best_team]} pe {flk}"
+                                        })
+                                        last_event_frame["pass"] = frame_idx
+                        last_ball_owner = (best_team, best_tid, frame_idx, b_nx, b_ny)
 
                     if prev_ball_norm is not None and current_ball_norm is not None:
-                        ball_speed = np.hypot(current_ball_norm[0] - prev_ball_norm[0], current_ball_norm[1] - prev_ball_norm[1])
+                        dx_m = (current_ball_norm[0] - prev_ball_norm[0]) * pitch_len_m
+                        dy_m = (current_ball_norm[1] - prev_ball_norm[1]) * pitch_wid_m
+                        ball_speed_mps = float(np.hypot(dx_m, dy_m)) / max(0.02, dt_sec)
                         in_goal_zone = (current_ball_norm[0] < 0.16 or current_ball_norm[0] > 0.84)
-                        if ball_speed > 0.035 and in_goal_zone and (frame_idx - last_event_frame["shot"]) >= int(fps * 5):
+                        moving_toward_goal = (current_ball_norm[0] < 0.16 and dx_m < -0.3) or (current_ball_norm[0] > 0.84 and dx_m > 0.3)
+                        in_central_corridor = (0.22 <= current_ball_norm[1] <= 0.78)
+                        if ball_speed_mps > kin_cfg['shot_mps'] and in_goal_zone and moving_toward_goal and in_central_corridor and (frame_idx - last_event_frame["shot"]) >= int(fps * 5):
                             team_metrics[att_id]["shots"] += 1
                             flk = "Stânga" if current_ball_norm[1] < 0.33 else ("Centru" if current_ball_norm[1] < 0.67 else "Dreapta")
                             timeline_events.append({
@@ -847,6 +880,7 @@ class VideoAnalysisPipeline:
                 "filtered_closeup_frames": ignored_closeup_frames_count
             },
             "teams": teams_summary,
+            "flashscore_stats": build_flashscore_tiered_stats(teams_summary, ev_labels, scoreboard_detected_meta),
             "timeline_events": timeline_events,
             "frames": tracking_records
         }
@@ -861,6 +895,112 @@ class VideoAnalysisPipeline:
             torch.mps.empty_cache()
 
         return summary_stats
+
+
+
+def build_flashscore_tiered_stats(teams_summary: dict, ev_labels: dict, scoreboard_meta: dict | None = None) -> list[dict]:
+    """Construiește comparația stil Flashscore organizată pe niveluri de încredere (A / B / C)."""
+    t0 = teams_summary.get("0", {})
+    t1 = teams_summary.get("1", {})
+    pass_lbl = ev_labels.get("pass", "Pase")
+    shot_lbl = ev_labels.get("shot", "Șuturi")
+
+    stats_list = [
+        {
+            "key": "possession",
+            "label": "Posesie / Control Teritorial",
+            "tier": "A",
+            "tier_label": "Nivel A • Determinist (CV + Homografie)",
+            "home_val": float(t0.get("attacking_share_pct", 50.0)),
+            "away_val": float(t1.get("attacking_share_pct", 50.0)),
+            "unit": "%",
+            "note": "Calculat determinist din proximitatea mingii și poziția jucătorilor proiectată 2D."
+        },
+        {
+            "key": "distance_km",
+            "label": "Distanță Totală Parcursă",
+            "tier": "A",
+            "tier_label": "Nivel A • Determinist (CV + Homografie)",
+            "home_val": float(t0.get("total_distance_km", 0.0)),
+            "away_val": float(t1.get("total_distance_km", 0.0)),
+            "unit": "km",
+            "note": "Integrare metrică a deplasărilor tuturor jucătorilor urmăriți pe terenul 2D."
+        },
+        {
+            "key": "sprints",
+            "label": "Sprinturi (> 24 km/h)",
+            "tier": "A",
+            "tier_label": "Nivel A • Determinist (CV + Homografie)",
+            "home_val": int(t0.get("sprint_count", 0)),
+            "away_val": int(t1.get("sprint_count", 0)),
+            "unit": "",
+            "note": "Numărul intervalelor în care viteza instantanee 2D depășește pragul de 24 km/h."
+        },
+        {
+            "key": "line_height",
+            "label": "Înălțime Medie Bloc Echipă",
+            "tier": "A",
+            "tier_label": "Nivel A • Determinist (CV + Homografie)",
+            "home_val": float(t0.get("avg_line_height_pct", 50.0)),
+            "away_val": float(t1.get("avg_line_height_pct", 50.0)),
+            "unit": "%",
+            "note": "Poziția medie pe axa longitudinală a terenului a jucătorilor de câmp."
+        },
+        {
+            "key": "passes",
+            "label": f"{pass_lbl} Estimate",
+            "tier": "B",
+            "tier_label": "Nivel B • Estimat Cinematic",
+            "home_val": int(t0.get("estimated_passes", 0)),
+            "away_val": int(t1.get("estimated_passes", 0)),
+            "unit": "",
+            "note": "Detectat prin transferul posesiei mingii între coechipieri pe traiectoria 2D."
+        },
+        {
+            "key": "line_breaking_passes",
+            "label": f"{pass_lbl} Care Sparg Liniile",
+            "tier": "B",
+            "tier_label": "Nivel B • Estimat Cinematic",
+            "home_val": int(t0.get("line_breaking_passes", 0)),
+            "away_val": int(t1.get("line_breaking_passes", 0)),
+            "unit": "",
+            "note": "Pase progresive care depășesc cel puțin o linie defensivă adversă."
+        },
+        {
+            "key": "ppda",
+            "label": "Indice Pressing (PPDA)",
+            "tier": "B",
+            "tier_label": "Nivel B • Estimat Cinematic",
+            "home_val": float(t0.get("ppda_index", 0.0)),
+            "away_val": float(t1.get("ppda_index", 0.0)),
+            "unit": "",
+            "note": "Pase adverse permise per acțiune defensivă (valoare mai mică = pressing mai agresiv)."
+        },
+        {
+            "key": "shots",
+            "label": f"{shot_lbl} Estimate",
+            "tier": "C",
+            "tier_label": "Nivel C • Asistat VLM / Heuristic",
+            "home_val": int(t0.get("estimated_shots", 0)),
+            "away_val": int(t1.get("estimated_shots", 0)),
+            "unit": "",
+            "note": "Necesită confirmare vizuală VLM/arbitraj pentru diferențierea șut pe poartă vs blocat."
+        },
+    ]
+
+    if scoreboard_meta and scoreboard_meta.get("score_0") is not None and scoreboard_meta.get("score_1") is not None:
+        stats_list.insert(0, {
+            "key": "tv_score",
+            "label": f"Scor Oficial TV ({scoreboard_meta.get('source', 'OCR')})",
+            "tier": "C",
+            "tier_label": "Nivel C • Extras OCR Tabelă TV",
+            "home_val": scoreboard_meta.get("score_0"),
+            "away_val": scoreboard_meta.get("score_1"),
+            "unit": "",
+            "note": "Citit automat din grafica tabelei de scor a transmisiunii TV."
+        })
+
+    return stats_list
 
 
 def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
@@ -982,6 +1122,7 @@ def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
     cap.release()
     out.release()
 
+    stats["flashscore_stats"] = build_flashscore_tiered_stats(stats["teams"], stats.get("event_labels", {}), stats.get("scoreboard_detected"))
     with open(metadata_path, "w") as f:
         json.dump(stats, f, indent=2)
 

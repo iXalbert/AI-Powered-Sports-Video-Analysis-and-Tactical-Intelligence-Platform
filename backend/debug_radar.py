@@ -120,9 +120,9 @@ def run_radar_diagnostic(
         reproj_err_px = None
         kp_vis = frame.copy()
 
-        # 1. Inspectăm output-ul brut al modelului de keypoints (dacă există)
+        # 1. Inspectăm output-ul modelului de keypoints la rezoluția nativă de antrenare (640) + RANSAC în metri
         if mapper.kp_model is not None:
-            res_kp = mapper.kp_model(frame, imgsz=1280, conf=0.25, device=device, verbose=False)[0]
+            res_kp = mapper.kp_model(frame, imgsz=640, conf=0.25, device=device, verbose=False)[0]
             if res_kp.keypoints is not None and len(res_kp.keypoints.xy) > 0:
                 xy = res_kp.keypoints.xy[0].cpu().numpy()
                 confs = (
@@ -134,7 +134,7 @@ def run_radar_diagnostic(
                 for k_i in range(min(len(xy), len(SOCCER_PITCH_32_KEYPOINTS_NORM))):
                     px, py = float(xy[k_i][0]), float(xy[k_i][1])
                     c = float(confs[k_i])
-                    if c >= 0.25 and px > 2.0 and py > 2.0:
+                    if c >= 0.45 and 4.0 <= px <= (w - 4.0) and 4.0 <= py <= (h - 4.0):
                         raw_kps_above_thresh += 1
                         src_pts.append([px, py])
                         dst_pts.append(SOCCER_PITCH_32_KEYPOINTS_NORM[k_i])
@@ -150,18 +150,10 @@ def run_radar_diagnostic(
                             cv2.LINE_AA,
                         )
 
-                if len(src_pts) >= 4:
-                    H_test, _ = cv2.findHomography(np.float32(src_pts), np.float32(dst_pts), cv2.RANSAC, 6.0)
-                    if H_test is not None and abs(H_test[2, 2]) > 1e-6:
-                        H_inv = np.linalg.inv(H_test)
-                        reproj_pts = cv2.perspectiveTransform(
-                            np.float32(dst_pts).reshape(-1, 1, 2), H_inv
-                        ).reshape(-1, 2)
-                        errs = np.linalg.norm(np.float32(src_pts) - reproj_pts, axis=1)
-                        reproj_err_px = round(float(np.mean(errs)), 2)
-
-        # 2. Rulăm update-ul efectiv al mapper-ului
+        # 2. Rulăm update-ul efectiv al mapper-ului și preluăm eroarea pe inlieri RANSAC
         _ = mapper.update_from_frame(frame)
+        if mapper.reprojection_errors_px:
+            reproj_err_px = round(float(mapper.reprojection_errors_px[-1]), 2)
         H_cur = mapper.H.copy()
         det_affine = round(float(np.linalg.det(H_cur[:2, :2])), 6)
 

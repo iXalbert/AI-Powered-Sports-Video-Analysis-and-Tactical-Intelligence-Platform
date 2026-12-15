@@ -15,6 +15,7 @@ def _build_deterministic_fallback_report(stats: dict) -> dict:
     t0 = stats["teams"]["0"]
     t1 = stats["teams"]["1"]
     sport = stats.get("sport", "Sport")
+    rq = stats.get("radar_quality", {})
 
     dom_team = t0 if t0["attacking_share_pct"] >= t1["attacking_share_pct"] else t1
     def_team = t1 if dom_team is t0 else t0
@@ -23,16 +24,20 @@ def _build_deterministic_fallback_report(stats: dict) -> dict:
     flank_map = {"left": "flancul stâng", "center": "zona centrală", "right": "flancul drept"}
     preferred_flank = max(dist, key=dist.get)
 
+    reproj_txt = ""
+    if rq.get("mean_reproj_error_px") is not None:
+        reproj_txt = f" (calibrare radar 2D: eroare medie {rq['mean_reproj_error_px']} px, lock {rq.get('dynamic_lock_pct', 0)}%)"
+
     return {
         "dominant_strategy": (
-            f"În această secvență de {sport}, {dom_team['name']} a controlat inițiativa ofensivă "
+            f"În această secvență de {sport}{reproj_txt}, {dom_team['name']} a controlat inițiativa ofensivă "
             f"({dom_team['attacking_share_pct']}% timp pe atac vs. {def_team['attacking_share_pct']}%), "
             f"construind preponderent pe {flank_map[preferred_flank]} ({dist[preferred_flank]}%)."
         ),
         "key_observations": [
-            f"Avans mediu în teren: {t0['name']} la {t0['avg_line_height_pct']}% față de {t1['name']} la {t1['avg_line_height_pct']}%.",
-            f"Distribuția atacurilor {t0['name']}: Stânga {t0['attacking_distribution_pct']['left']}% | Centru {t0['attacking_distribution_pct']['center']}% | Dreapta {t0['attacking_distribution_pct']['right']}%.",
-            f"Volum acțiuni estimate: {t0['name']} ({t0.get('estimated_passes', 0)} pase, {t0.get('estimated_shots', 0)} șuturi) vs. {t1['name']} ({t1.get('estimated_passes', 0)} pase, {t1.get('estimated_shots', 0)} șuturi)."
+            f"[Nivel A - Determinist] Distanță parcursă & bloc: {t0['name']} ({t0.get('total_distance_km', 0)} km, linie la {t0['avg_line_height_pct']}%) vs. {t1['name']} ({t1.get('total_distance_km', 0)} km, linie la {t1['avg_line_height_pct']}%).",
+            f"[Nivel A - Determinist] Distribuția atacurilor {t0['name']}: Stânga {t0['attacking_distribution_pct']['left']}% | Centru {t0['attacking_distribution_pct']['center']}% | Dreapta {t0['attacking_distribution_pct']['right']}%.",
+            f"[Nivel B/C - Cinematic] Acțiuni detectate: {t0['name']} ({t0.get('estimated_passes', 0)} pase, {t0.get('line_breaking_passes', 0)} progresive, PPDA {t0.get('ppda_index', 0)}) vs. {t1['name']} ({t1.get('estimated_passes', 0)} pase, {t1.get('line_breaking_passes', 0)} progresive, PPDA {t1.get('ppda_index', 0)})."
         ],
         "tactical_recommendation": (
             f"Echipa {def_team['name']} trebuie să compacteze blocul defensiv pe {flank_map[preferred_flank]} "
@@ -57,17 +62,20 @@ def generate_tactical_report(
 
         compact_stats = {
             "sport": sport or stats.get("sport"),
+            "radar_quality": stats.get("radar_quality"),
             "video_info": stats.get("video_info"),
             "teams": stats.get("teams"),
+            "flashscore_tiered_stats": stats.get("flashscore_stats", []),
             "events_count": len(stats.get("timeline_events", [])),
             "sample_events": stats.get("timeline_events", [])[:12]
         }
 
         prompt = (
             "Ești un analist tactic sportiv profesionist. Analizează EXCLUSIV datele matematice de mai jos "
-            "(extrase prin Computer Vision și homografie 2D) și cadrele-cheie atașate, apoi returnează un obiect JSON valid cu exact 3 chei:\n"
-            '- "dominant_strategy": string (2-3 fraze despre cine domină și cum construiește)\n'
-            '- "key_observations": listă de 3 string-uri scurte cu observații tactice concrete bazate pe cifre\n'
+            "(extrase prin Computer Vision și homografie 2D, grupate pe Nivel A Determinist, Nivel B Cinematic și Nivel C VLM/OCR) "
+            "și cadrele-cheie atașate, apoi returnează un obiect JSON valid cu exact 3 chei:\n"
+            '- "dominant_strategy": string (2-3 fraze despre cine domină și cum construiește, citând cifre exacte)\n'
+            '- "key_observations": listă de 3 string-uri scurte cu observații tactice concrete bazate pe cifrele din Nivel A și B\n'
             '- "tactical_recommendation": string (recomandare concretă pentru antrenor)\n\n'
             f"Date meci:\n{json.dumps(compact_stats, ensure_ascii=False)}"
         )
@@ -82,7 +90,7 @@ def generate_tactical_report(
                         pass
 
         response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
+            model="gemini-2.5-flash",
             contents=contents,
             config={"response_mime_type": "application/json"}
         )
@@ -114,18 +122,20 @@ def answer_tactical_question(question: str, stats: dict, report: dict | None = N
         client = genai.Client(api_key=api_key)
         context = {
             "sport": stats.get("sport"),
+            "radar_quality": stats.get("radar_quality"),
             "teams": stats.get("teams"),
+            "flashscore_tiered_stats": stats.get("flashscore_stats", []),
             "events": stats.get("timeline_events", [])[:20],
             "report_summary": report or {}
         }
         prompt = (
             "Ești un analist tactic sportiv profesionist (TacticAI Assistant). "
-            "Răspunde concis, clar și ancorat strict în cifrele de mai jos la întrebarea antrenorului.\n\n"
+            "Răspunde concis, clar și ancorat strict în cifrele de mai jos (menționând dacă o metrică este Nivel A deterministă sau Nivel B/C estimată) la întrebarea antrenorului.\n\n"
             f"Date meci:\n{json.dumps(context, ensure_ascii=False)}\n\n"
             f"Întrebarea utilizatorului: {question}"
         )
         res = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
+            model="gemini-2.5-flash",
             contents=[prompt]
         )
         return res.text.strip()
