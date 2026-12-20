@@ -165,6 +165,11 @@ class PitchHomographyMapper:
         ny = float(np.clip(ry, 0.0, 1.0))
         return nx, ny
 
+    def is_inside_court(self, px: float, py: float, margin_norm_x: float = 0.04, margin_norm_y: float = 0.05) -> bool:
+        """Verifică dacă picioarele jucătorului sunt pe teren (exclude spectatorii și banca de rezerve)."""
+        rx, ry = self.map_point_raw(px, py)
+        return (-margin_norm_x <= rx <= 1.0 + margin_norm_x) and (-margin_norm_y <= ry <= 1.0 + margin_norm_y)
+
     def get_quality_metrics(self) -> dict:
         valid_pct = round((self.valid_homography_frames / max(1, self.total_tactical_frames)) * 100.0, 1)
         inside_pct = round((self.inside_pitch_players / max(1, self.total_mapped_players)) * 100.0, 1)
@@ -400,7 +405,7 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
         reg = SPORT_KEYPOINT_REGISTRY.get(self.sport_key, {})
         model_path = keypoint_model_path or reg.get("model_path", "")
         self.target_keypoints_norm = reg.get("keypoints_norm")
-        self.pitch_length_m, self.pitch_width_m = reg.get("pitch_dims_m", (105.0, 68.0))
+        self.pitch_length_m, self.pitch_width_m = SPORT_DIMENSIONS_METERS.get(self.sport_key, (105.0, 68.0))
 
         self.kp_model = (
             YOLO(model_path)

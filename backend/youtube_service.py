@@ -4,8 +4,9 @@ import yt_dlp
 
 def download_youtube_video(url: str, output_path: str, browser: str = "chrome") -> str:
     """
-    Descarcă un videoclip YouTube în format MP4 folosind cookies din browser
-    pentru a evita eroarea 'Sign in to confirm you’re not a bot'.
+    Descarcă un videoclip YouTube în format MP4 folosind mai întâi clienții
+    mobili (android/ios) pentru a evita eroarea HTTP 403, iar ca fallback
+    folosește cookies din browserele instalate pe macOS.
     """
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
@@ -18,15 +19,21 @@ def download_youtube_video(url: str, output_path: str, browser: str = "chrome") 
         "overwrites": True,
     }
 
-    # Încercăm pe rând browserele uzuale de pe macOS (Chrome, Safari, Brave, Firefox)
-    browsers_to_try = [browser, "safari", "brave", "firefox", None]
+    # Strategii ordonate: clienții android/ios evită aproape mereu HTTP 403 fără cookies
+    attempts = [
+        {"extractor_args": {"youtube": {"player_client": ["android", "ios"]}}},
+        {"extractor_args": {"youtube": {"player_client": ["web_creator", "android"]}}},
+        {"cookiesfrombrowser": (browser,)},
+        {"cookiesfrombrowser": ("safari",)},
+        {"cookiesfrombrowser": ("brave",)},
+        {"cookiesfrombrowser": ("firefox",)},
+        {},
+    ]
+
     last_error = None
 
-    for b in dict.fromkeys(browsers_to_try):
-        opts = dict(base_opts)
-        if b is not None:
-            opts["cookiesfrombrowser"] = (b,)
-
+    for extra_opts in attempts:
+        opts = {**base_opts, **extra_opts}
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
@@ -36,5 +43,5 @@ def download_youtube_video(url: str, output_path: str, browser: str = "chrome") 
             continue
 
     raise RuntimeError(
-        f"Nu s-a putut descărca clipul YouTube. Asigură-te că ești logat în YouTube în Chrome/Safari. Detalii: {last_error}"
+        f"Nu s-a putut descărca clipul YouTube. Asigură-te că yt-dlp este actualizat (pip install -U yt-dlp). Detalii: {last_error}"
     )

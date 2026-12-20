@@ -13,12 +13,14 @@ from backend.team_classifier import TeamClassifier
 from backend.scoreboard_reader import ScoreboardReader
 from backend.camera_classifier import TacticalCameraFilter
 from backend.jersey_recognizer import JerseyNumberRecognizer
+from backend.sports_config import get_sport_config
 from backend.pitch_radar import (
     PitchHomographyMapper,
     AutoPitchHomographyMapper,
     InteractiveOpticalFlowMapper,
     draw_2d_pitch_canvas,
-    render_live_radar_frame
+    render_live_radar_frame,
+    filter_ball_outlier,
 )
 
 
@@ -102,7 +104,6 @@ def get_sport_pitch_dimensions(sport: str) -> tuple[float, float]:
     return (105.0, 68.0)
 
 
-
 def get_sport_kinematic_thresholds(sport: str) -> dict:
     """Praguri fizice adaptate dimensiunilor și dinamicii fiecărui sport."""
     s = sport.lower()
@@ -116,8 +117,8 @@ def get_sport_kinematic_thresholds(sport: str) -> dict:
         return {"sprint_kmh": 26.0, "control_m": 2.4, "min_pass_m": 3.0, "prog_pass_m": 11.0, "shot_mps": 15.0, "max_human_kmh": 42.0}
     if "rugby" in s:
         return {"sprint_kmh": 23.0, "control_m": 2.6, "min_pass_m": 3.0, "prog_pass_m": 11.0, "shot_mps": 13.0, "max_human_kmh": 37.0}
-    # Fotbal (default 105x68m)
     return {"sprint_kmh": 24.0, "control_m": 2.6, "min_pass_m": 3.5, "prog_pass_m": 13.0, "shot_mps": 14.0, "max_human_kmh": 38.0}
+
 
 def resolve_sport_class_ids(model) -> tuple[list[int], list[int]]:
     names = {int(k): str(v).lower().strip() for k, v in model.names.items()}
@@ -233,7 +234,7 @@ class VideoAnalysisPipeline:
         stat = os.stat(input_path)
         sig = (
             f"{os.path.basename(input_path)}_{stat.st_size}_{start_frame}_{end_frame}_"
-            f"{stride}_{model_name}_{tracker_name}_{round(conf_thresh, 2)}_{round(iou_thresh, 2)}_v3"
+            f"{stride}_{model_name}_{tracker_name}_{round(conf_thresh, 2)}_{round(iou_thresh, 2)}_v4"
         )
         digest = hashlib.md5(sig.encode()).hexdigest()[:14]
         return os.path.join(self.cache_dir, f"tracks_{digest}.pkl")
@@ -381,7 +382,8 @@ class VideoAnalysisPipeline:
 
         hc = homography_corners or {}
         use_auto_h = hc.get("auto_homography", True)
-        kp_model_path = os.path.join("models", "football_pitch_keypoints.pt")
+        sport_cfg = get_sport_config(sport)
+        kp_model_path = sport_cfg.keypoint_model_path
 
         if use_auto_h:
             mapper = AutoPitchHomographyMapper(
@@ -417,9 +419,17 @@ class VideoAnalysisPipeline:
             device=self.device
         )
 
+        # Prag de confidență adaptat sporturilor indoor (unde spectatorii sunt foarte aproape de teren)
+        s_low = sport.lower()
+        effective_conf = (
+            max(conf_thresh, 0.32)
+            if ("baschet" in s_low or "basketball" in s_low or "handbal" in s_low or "handball" in s_low or "volei" in s_low or "volleyball" in s_low)
+            else conf_thresh
+        )
+
         # Cache de tracking salvat per configurație
         cache_path = self._get_cache_path(
-            input_path, start_frame, end_frame, frame_stride, model_name, tracker_name, conf_thresh, iou_thresh
+            input_path, start_frame, end_frame, frame_stride, model_name, tracker_name, effective_conf, iou_thresh
         )
         cached_tracks = None
         if os.path.exists(cache_path):
@@ -519,7 +529,7 @@ class VideoAnalysisPipeline:
                     tracker=tracker_name,
                     classes=target_classes,
                     imgsz=1280,
-                    conf=conf_thresh,
+                    conf=effective_conf,
                     iou=iou_thresh,
                     device=self.device,
                     verbose=False
@@ -560,7 +570,14 @@ class VideoAnalysisPipeline:
                 by = float((b_xyxy[1] + b_xyxy[3]) / 2)
                 current_ball_pos = (bx, by)
                 if is_tactical:
-                    current_ball_norm = mapper.map_point(bx, by)
+                    raw_ball_norm = mapper.map_point(bx, by)
+                    current_ball_norm = filter_ball_outlier(
+                        last_ball_norm,
+                        raw_ball_norm,
+                        pitch_length_m=pitch_len_m,
+                        pitch_width_m=pitch_wid_m,
+                        max_step_m=7.5,
+                    )
                     last_ball_pos = current_ball_pos
                     last_ball_norm = current_ball_norm
                     ball_missing_streak = 0
@@ -598,6 +615,8 @@ class VideoAnalysisPipeline:
                 for idx_p, p_box in enumerate(p_xyxy_arr):
                     px_f = float((p_box[0] + p_box[2]) / 2)
                     py_f = float(p_box[3])
+                    if getattr(mapper, "has_dynamic_lock", False) and not mapper.is_inside_court(px_f, py_f):
+                        continue
                     d = np.hypot(px_f - current_ball_pos[0], py_f - current_ball_pos[1])
                     if d < min_d and p_tids_arr[idx_p] is not None:
                         min_d = d
@@ -605,6 +624,14 @@ class VideoAnalysisPipeline:
                         ball_holder_tid = clean_id_map.setdefault(raw_h_tid, len(clean_id_map) + 1)
 
             for i, xyxy in enumerate(p_xyxy_arr):
+                cx = float((xyxy[0] + xyxy[2]) / 2)
+                by = float(xyxy[3])
+
+                # Elimină spectatorii, antrenorii și banca de rezerve atunci când terenul este calibrat
+                if is_tactical and getattr(mapper, "has_dynamic_lock", False):
+                    if not mapper.is_inside_court(cx, by, margin_norm_x=0.05, margin_norm_y=0.06):
+                        continue
+
                 raw_tid = int(p_tids_arr[i]) if p_tids_arr[i] is not None else None
                 tid = clean_id_map.setdefault(raw_tid, len(clean_id_map) + 1) if raw_tid is not None else None
                 raw_team, color_bgr = team_classifier.predict(frame, xyxy)
@@ -623,8 +650,6 @@ class VideoAnalysisPipeline:
                 jersey_num = jersey_recognizer.detect_and_vote(frame, xyxy, tid) if is_tactical else None
                 display_badge = format_player_badge(tid, jersey_num)
 
-                cx = float((xyxy[0] + xyxy[2]) / 2)
-                by = float(xyxy[3])
                 nx, ny = mapper.map_point(cx, by)
 
                 if is_tactical and stable_team in (0, 1):
@@ -639,10 +664,10 @@ class VideoAnalysisPipeline:
                             dy_m = (ny - last_positions[tid][1]) * pitch_wid_m
                             dist_m = float(np.hypot(dx_m, dy_m))
                             speed_kmh = (dist_m / max(0.05, dt_sec)) * 3.6
-                            if dist_m < 14.0 and speed_kmh < 38.0:
+                            if dist_m < 14.0 and speed_kmh < kin_cfg["max_human_kmh"]:
                                 p_dists = team_metrics[stable_team]["player_distances"]
                                 p_dists[tid] = p_dists.get(tid, 0.0) + dist_m
-                                if speed_kmh >= 24.0:
+                                if speed_kmh >= kin_cfg["sprint_kmh"]:
                                     team_metrics[stable_team]["sprints"] += 1
                         last_positions[tid] = (nx, ny)
 
@@ -679,24 +704,23 @@ class VideoAnalysisPipeline:
                     best_d, best_team, best_tid, b_nx, b_ny = candidates[0]
                     att_id = best_team
 
-                    # Distanță reală în metri pe terenul 2D între jucător și minge (independentă de rezoluția video)
                     dist_ball_player_m = 99.0
                     if current_ball_norm is not None:
                         dist_ball_player_m = float(np.hypot(
                             (b_nx - current_ball_norm[0]) * pitch_len_m,
                             (b_ny - current_ball_norm[1]) * pitch_wid_m
                         ))
-                    has_ball_control = (dist_ball_player_m <= kin_cfg['control_m']) or (best_d < max(45.0, video_info.width * 0.042))
+                    has_ball_control = (dist_ball_player_m <= kin_cfg["control_m"]) or (best_d < max(45.0, video_info.width * 0.042))
 
                     if has_ball_control and best_tid is not None:
                         if last_ball_owner is not None:
                             prev_team, prev_tid, prev_f, prev_ox, prev_oy = last_ball_owner
                             if prev_team == best_team and prev_tid != best_tid and (frame_idx - prev_f) >= int(fps * 0.45):
                                 pass_dist_m = float(np.hypot((b_nx - prev_ox) * pitch_len_m, (b_ny - prev_oy) * pitch_wid_m))
-                                if pass_dist_m >= kin_cfg['min_pass_m']:
+                                if pass_dist_m >= kin_cfg["min_pass_m"]:
                                     team_metrics[best_team]["passes"] += 1
                                     long_gain_m = abs(b_nx - prev_ox) * pitch_len_m
-                                    if long_gain_m >= kin_cfg['prog_pass_m'] or pass_dist_m >= (kin_cfg['prog_pass_m'] * 1.35):
+                                    if long_gain_m >= kin_cfg["prog_pass_m"] or pass_dist_m >= (kin_cfg["prog_pass_m"] * 1.35):
                                         team_metrics[best_team]["line_breaking_passes"] += 1
                                     if (frame_idx - last_event_frame["pass"]) >= int(fps * 3.5):
                                         flk = "Stânga" if b_ny < 0.33 else ("Centru" if b_ny < 0.67 else "Dreapta")
@@ -721,7 +745,7 @@ class VideoAnalysisPipeline:
                         in_goal_zone = (current_ball_norm[0] < 0.16 or current_ball_norm[0] > 0.84)
                         moving_toward_goal = (current_ball_norm[0] < 0.16 and dx_m < -0.3) or (current_ball_norm[0] > 0.84 and dx_m > 0.3)
                         in_central_corridor = (0.22 <= current_ball_norm[1] <= 0.78)
-                        if ball_speed_mps > kin_cfg['shot_mps'] and in_goal_zone and moving_toward_goal and in_central_corridor and (frame_idx - last_event_frame["shot"]) >= int(fps * 5):
+                        if ball_speed_mps > kin_cfg["shot_mps"] and in_goal_zone and moving_toward_goal and in_central_corridor and (frame_idx - last_event_frame["shot"]) >= int(fps * 5):
                             team_metrics[att_id]["shots"] += 1
                             flk = "Stânga" if current_ball_norm[1] < 0.33 else ("Centru" if current_ball_norm[1] < 0.67 else "Dreapta")
                             timeline_events.append({
@@ -901,7 +925,6 @@ class VideoAnalysisPipeline:
             torch.mps.empty_cache()
 
         return summary_stats
-
 
 
 def build_flashscore_tiered_stats(teams_summary: dict, ev_labels: dict, scoreboard_meta: dict | None = None) -> list[dict]:

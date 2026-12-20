@@ -17,7 +17,12 @@ from backend.llm_service import generate_tactical_report, answer_tactical_questi
 from backend.youtube_service import download_youtube_video
 from backend.benchmark import run_full_benchmark, evaluate_events_against_ground_truth, BENCHMARK_DIR
 
+from backend.cloud_services import init_sentry, upload_file_to_r2
+import sentry_sdk
+
 load_dotenv()
+init_sentry()
+
 
 app = FastAPI(title="AI Sports Tactical Analysis API")
 app.add_middleware(
@@ -45,7 +50,6 @@ pipeline = VideoAnalysisPipeline(model_name="yolov8n.pt")
 @app.get("/api/health")
 def health_check():
     return {"status": "ok"}
-
 
 @app.post("/api/upload_chunk")
 async def upload_video_chunk(
@@ -138,6 +142,15 @@ def run_analysis_job(
 
         report = generate_tactical_report(stats, visuals["key_frames"], session_dir)
 
+        video_public_url = f"/files/{session_id}/annotated_video.mp4"
+        r2_video = upload_file_to_r2(
+            os.path.join(session_dir, "annotated_video.mp4"),
+            f"sessions/{session_id}/annotated_video.mp4",
+            "video/mp4"
+        )
+        if r2_video:
+            video_public_url = r2_video
+
         result_payload = {
             "session_id": session_id,
             "video_title": video_title,
@@ -146,7 +159,7 @@ def run_analysis_job(
             "tracker_used": tracker_name,
             "stats": {k: v for k, v in stats.items() if k != "frames"},
             "visuals": {
-                "video_url": f"/files/{session_id}/annotated_video.mp4",
+                "video_url": video_public_url,
                 "heatmap_team_0_url": f"/files/{session_id}/{visuals['heatmap_team_0']}",
                 "heatmap_team_1_url": f"/files/{session_id}/{visuals['heatmap_team_1']}",
                 "timeline_url": f"/files/{session_id}/timeline.png",
@@ -171,6 +184,7 @@ def run_analysis_job(
     except Exception as e:
         import traceback
         traceback.print_exc()
+        sentry_sdk.capture_exception(e)
         jobs_status[session_id] = {"status": "failed", "error": str(e)}
 
 
