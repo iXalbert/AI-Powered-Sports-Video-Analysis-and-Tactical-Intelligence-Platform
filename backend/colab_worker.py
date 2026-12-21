@@ -3,6 +3,7 @@ import time
 import json
 import traceback
 from dotenv import load_dotenv
+import urllib.request
 
 load_dotenv()
 
@@ -35,6 +36,9 @@ def process_queued_job(redis, pipeline: VideoAnalysisPipeline, job: dict):
         if job.get("youtube_url"):
             update_job_status(redis, session_id, "downloading_youtube", 5)
             download_youtube_video(job["youtube_url"], input_path)
+        elif job.get("input_url"):
+            update_job_status(redis, session_id, "downloading_input", 5)
+            urllib.request.urlretrieve(job["input_url"], input_path)
 
         update_job_status(redis, session_id, "processing", 10)
 

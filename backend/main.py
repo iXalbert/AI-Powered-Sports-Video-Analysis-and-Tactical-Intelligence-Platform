@@ -17,6 +17,10 @@ from backend.llm_service import generate_tactical_report, answer_tactical_questi
 from backend.youtube_service import download_youtube_video
 from backend.benchmark import run_full_benchmark, evaluate_events_against_ground_truth, BENCHMARK_DIR
 
+from backend.cloud_services import enqueue_analysis_job
+from backend.cloud_services import enqueue_analysis_job, upload_file_to_r2
+
+
 from backend.cloud_services import init_sentry, upload_file_to_r2
 import sentry_sdk
 
@@ -337,30 +341,68 @@ async def start_analysis(
         h_corners = {}
 
     jobs_status[session_id] = {"status": "queued", "progress": 0}
-    background_tasks.add_task(
-        run_analysis_job,
-        session_id,
-        input_path,
-        session_dir,
-        team_a.strip() or "Team A",
-        team_b.strip() or "Team B",
-        color_a,
-        color_b,
-        sport,
-        h_corners,
-        clean_url,
-        video_title,
-        max(0.0, start_sec),
-        dur,
-        model_name.strip() or "yolov8n.pt",
-        tracker_name.strip() or "bytetrack.yaml",
-        float(conf_thresh),
-        float(iou_thresh),
-        int(frame_skip),
-        bool(filter_non_tactical)
-    )
 
-    return {"session_id": session_id, "message": "Analysis started"}
+    use_queue = os.getenv("USE_UPSTASH_QUEUE", "false").lower() == "true"
+    job_payload = {
+        "session_id": session_id,
+        "input_path": input_path,
+        "session_dir": session_dir,
+        "team_a": team_a.strip() or "Team A",
+        "team_b": team_b.strip() or "Team B",
+        "color_a": color_a,
+        "color_b": color_b,
+        "sport": sport,
+        "homography_corners": h_corners,
+        "youtube_url": clean_url,
+        "video_title": video_title,
+        "start_sec": max(0.0, start_sec),
+        "duration_sec": dur,
+        "model_name": model_name.strip() or "yolov8n.pt",
+        "tracker_name": tracker_name.strip() or "bytetrack.yaml",
+        "conf_thresh": float(conf_thresh),
+        "iou_thresh": float(iou_thresh),
+        "frame_skip": int(frame_skip),
+        "filter_non_tactical": bool(filter_non_tactical),
+    }
+
+    use_queue = os.getenv("USE_UPSTASH_QUEUE", "false").lower() == "true"
+    use_r2 = os.getenv("USE_R2_STORAGE", "false").lower() == "true"
+
+    input_url = None
+    if use_queue and use_r2 and not clean_url and os.path.exists(input_path):
+        input_url = upload_file_to_r2(
+            local_path=input_path,
+            object_key=f"sessions/{session_id}/input.mp4",
+            content_type="video/mp4",
+        )
+
+    job_payload = {
+        "session_id": session_id,
+        "input_path": input_path,
+        "input_url": input_url,
+        "session_dir": session_dir,
+        "team_a": team_a.strip() or "Team A",
+        "team_b": team_b.strip() or "Team B",
+        "color_a": color_a,
+        "color_b": color_b,
+        "sport": sport,
+        "homography_corners": h_corners,
+        "youtube_url": clean_url,
+        "video_title": video_title,
+        "start_sec": max(0.0, start_sec),
+        "duration_sec": dur,
+        "model_name": model_name.strip() or "yolov8n.pt",
+        "tracker_name": tracker_name.strip() or "bytetrack.yaml",
+        "conf_thresh": float(conf_thresh),
+        "iou_thresh": float(iou_thresh),
+        "frame_skip": int(frame_skip),
+        "filter_non_tactical": bool(filter_non_tactical),
+    }
+
+    if use_queue and (clean_url or input_url):
+        ok = enqueue_analysis_job(job_payload)
+        if ok:
+            return {"session_id": session_id, "message": "Job queued for Colab worker"}
 
 
 @app.post("/api/swap_teams/{session_id}")
