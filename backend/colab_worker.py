@@ -4,6 +4,7 @@ import json
 import traceback
 from dotenv import load_dotenv
 import urllib.request
+from backend.cloud_services import _get_r2_client
 
 load_dotenv()
 
@@ -38,7 +39,10 @@ def process_queued_job(redis, pipeline: VideoAnalysisPipeline, job: dict):
             download_youtube_video(job["youtube_url"], input_path)
         elif job.get("input_url"):
             update_job_status(redis, session_id, "downloading_input", 5)
-            urllib.request.urlretrieve(job["input_url"], input_path)
+            r2 = _get_r2_client()
+            bucket = os.getenv("R2_BUCKET_NAME")
+            object_key = f"sessions/{session_id}/input.mp4"
+            r2.download_file(bucket, object_key, input_path)
 
         update_job_status(redis, session_id, "processing", 10)
 
