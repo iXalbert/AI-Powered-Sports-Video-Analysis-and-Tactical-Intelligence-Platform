@@ -19,7 +19,7 @@ import {
 } from "firebase/firestore";
 
 const firebaseConfig = {
-  apiKey: "AIzaSyC3lePwSdKG4hWSzSNFGe2Rr8ZQnINg18s",
+  apiKey: VITE_FIREBASE_API_KEY,
   authDomain: "licenta-870f5.firebaseapp.com",
   projectId: "licenta-870f5",
   storageBucket: "licenta-870f5.firebasestorage.app",

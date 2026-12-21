@@ -23,3 +23,4 @@ runs/
 jerseydetection-1/
 runs_jersey/*.mp4
 *.mp4
+models_v1.zip
