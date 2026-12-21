@@ -19,13 +19,12 @@ import {
 } from "firebase/firestore";
 
 const firebaseConfig = {
-  apiKey: VITE_FIREBASE_API_KEY,
-  authDomain: "licenta-870f5.firebaseapp.com",
-  projectId: "licenta-870f5",
-  storageBucket: "licenta-870f5.firebasestorage.app",
-  messagingSenderId: "360672525250",
-  appId: "1:360672525250:web:2069aa83165dde6d8c745b",
-  measurementId: "G-RSZ1KSLV80",
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
 };
 
 const app = initializeApp(firebaseConfig);
