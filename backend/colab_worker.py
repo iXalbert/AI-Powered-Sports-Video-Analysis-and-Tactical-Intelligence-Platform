@@ -50,7 +50,7 @@ def process_queued_job(redis, pipeline: VideoAnalysisPipeline, job: dict):
             homography_corners=job.get("homography_corners", {}),
             start_sec=float(job.get("start_sec", 0.0)),
             duration_sec=job.get("duration_sec"),
-            model_name=job.get("model_name", "yolov8n.pt"),
+            model_name = job.get("model_name", "models/football_yolov8.pt"),
             tracker_name=job.get("tracker_name", "bytetrack.yaml"),
             conf_thresh=float(job.get("conf_thresh", 0.15)),
             iou_thresh=float(job.get("iou_thresh", 0.50)),
@@ -97,7 +97,7 @@ def run_worker_loop(poll_interval_sec: float = 3.0):
     if not redis:
         raise RuntimeError("Upstash Redis nu este activat. Verifică USE_UPSTASH_QUEUE=true și cheile în .env.")
 
-    pipeline = VideoAnalysisPipeline(model_name="yolov8n.pt")
+    pipeline = VideoAnalysisPipeline(model_name="models/football_yolov8.pt")
     print("🚀 Colab Worker pornit — ascultă coada Upstash Redis...")
 
     while True:
