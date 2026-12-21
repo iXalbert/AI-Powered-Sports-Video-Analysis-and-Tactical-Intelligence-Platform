@@ -17,9 +17,8 @@ from backend.llm_service import generate_tactical_report, answer_tactical_questi
 from backend.youtube_service import download_youtube_video
 from backend.benchmark import run_full_benchmark, evaluate_events_against_ground_truth, BENCHMARK_DIR
 
-from backend.cloud_services import enqueue_analysis_job
-from backend.cloud_services import enqueue_analysis_job, upload_file_to_r2
 
+from backend.cloud_services import enqueue_analysis_job, upload_file_to_r2, get_redis_queue
 
 from backend.cloud_services import init_sentry, upload_file_to_r2
 import sentry_sdk
@@ -492,21 +491,32 @@ def extract_custom_phase_clip(session_id: str, timestamp_sec: float = Form(...))
         "window_end": round(timestamp_sec + 5.0, 1)
     }
 
-
 @app.get("/api/status/{session_id}")
 def get_status(session_id: str):
+    if os.getenv("USE_UPSTASH_QUEUE", "false").lower() == "true":
+        redis = get_redis_queue()
+        if redis:
+            raw = redis.get(f"job_status:{session_id}")
+            if raw:
+                return json.loads(raw) if isinstance(raw, str) else raw
     if session_id not in jobs_status:
         raise HTTPException(status_code=404, detail="Session not found")
     return jobs_status[session_id]
 
-
 @app.get("/api/results/{session_id}")
 def get_results(session_id: str):
     result_file = os.path.join(STORAGE_DIR, session_id, "final_result.json")
-    if not os.path.exists(result_file):
-        raise HTTPException(status_code=404, detail="Results not ready")
-    with open(result_file, "r") as f:
-        return json.load(f)
+    if os.path.exists(result_file):
+        with open(result_file, "r") as f:
+            return json.load(f)
+    if os.getenv("USE_UPSTASH_QUEUE", "false").lower() == "true":
+        redis = get_redis_queue()
+        if redis:
+            raw = redis.get(f"job_result:{session_id}")
+            if raw:
+                return json.loads(raw) if isinstance(raw, str) else raw
+    raise HTTPException(status_code=404, detail="Results not ready")
+
 
 
 @app.get("/api/tracking/{session_id}")

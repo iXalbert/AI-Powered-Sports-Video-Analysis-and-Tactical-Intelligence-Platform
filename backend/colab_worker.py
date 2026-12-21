@@ -39,10 +39,13 @@ def process_queued_job(redis, pipeline: VideoAnalysisPipeline, job: dict):
             download_youtube_video(job["youtube_url"], input_path)
         elif job.get("input_url"):
             update_job_status(redis, session_id, "downloading_input", 5)
+            print(f"⬇️ Descarc din R2: sessions/{session_id}/input.mp4 ...", flush=True)
             r2 = _get_r2_client()
             bucket = os.getenv("R2_BUCKET_NAME")
             object_key = f"sessions/{session_id}/input.mp4"
             r2.download_file(bucket, object_key, input_path)
+            print(f"✅ Descărcat în {input_path} ({os.path.getsize(input_path)/1024/1024:.1f} MB)", flush=True)
+
 
         update_job_status(redis, session_id, "processing", 10)
 
