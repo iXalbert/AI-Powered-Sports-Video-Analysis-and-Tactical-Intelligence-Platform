@@ -57,29 +57,43 @@ class TacticalCameraFilter:
 
         return total >= 4 and (steep_count / total) > 0.62
 
-    def classify_frame(self, frame_bgr: np.ndarray, player_bboxes: np.ndarray) -> tuple[bool, str]:
+    def classify_frame(
+            self, frame_bgr: np.ndarray, player_bboxes: np.ndarray
+    ) -> tuple[bool, str]:
         frame_h = frame_bgr.shape[0]
         pitch_ratio = self._compute_pitch_coverage(frame_bgr)
 
+        # Inițializăm contorul de debounce o singură dată
+        if not hasattr(self, "_low_player_streak"):
+            self._low_player_streak = 0
+
         # 1. Prea puțin teren vizibil (grafică TV, tranziție scor/logo, tribune, bancă rezerve)
         if pitch_ratio < 0.28:
-            return False, "Grafică TV / Margine teren"
+            self._low_player_streak = 0
+            return False, "Grafica TV / Margine teren"
 
-        # 2. Prea puțini jucători detectați pentru o imagine tactică de ansamblu
+        # 2. Prea puțini jucători detectați (cu debounce de 8 cadre ca să nu pâlpâie la faza din careu)
         num_players = len(player_bboxes)
         if num_players < 4:
-            return False, "Cadru izolat (<4 jucători)"
+            self._low_player_streak += 1
+            if self._low_player_streak >= 8:
+                return False, "Cadru izolat (<4 jucatori)"
+        else:
+            self._low_player_streak = 0
 
         # 3. Verificăm dimensiunea jucătorilor în cadru (Close-up / Zoom pe jucător sau portar)
-        heights_pct = [(xyxy[3] - xyxy[1]) / float(frame_h) for xyxy in player_bboxes]
-        median_h = float(np.median(heights_pct))
-        max_h = float(np.max(heights_pct))
+        if num_players > 0:
+            heights_pct = [
+                (xyxy[3] - xyxy[1]) / float(frame_h) for xyxy in player_bboxes
+            ]
+            median_h = float(np.median(heights_pct))
+            max_h = float(np.max(heights_pct))
 
-        if median_h > 0.22 or max_h > 0.38:
-            return False, "Close-up Jucător / Celebrare"
+            if median_h > 0.22 or max_h > 0.38:
+                return False, "Close-up Jucator / Celebrare"
 
         # 4. Verificăm unghiul din spatele porții (reluare)
         if self._is_behind_goal_angle(frame_bgr):
-            return False, "Reluare unghi poartă"
+            return False, "Reluare unghi poarta"
 
         return True, "TACTICAL_WIDE"

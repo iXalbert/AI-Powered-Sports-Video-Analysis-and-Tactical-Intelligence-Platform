@@ -656,33 +656,81 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
                         dst_list.append(self.target_keypoints_norm[idx])
                         detected_pixels.append((int(px), int(py)))
 
-                if len(src_list) >= 4:
+                if len(src_list) >= 5:
                     src_pts = np.float32(src_list)
                     dst_pts = np.float32(dst_list)
-                    scale_m = np.array([getattr(self, 'pitch_length_m', 105.0), getattr(self, 'pitch_width_m', 68.0)], dtype=np.float32)
+                    scale_m = np.array(
+                        [
+                            getattr(self, "pitch_length_m", 105.0),
+                            getattr(self, "pitch_width_m", 68.0),
+                        ],
+                        dtype=np.float32,
+                    )
                     dst_m = dst_pts * scale_m
-                    H_m, inlier_mask = cv2.findHomography(src_pts, dst_m, cv2.RANSAC, 2.5)
+                    H_m, inlier_mask = cv2.findHomography(
+                        src_pts, dst_m, cv2.RANSAC, 2.5
+                    )
                     if H_m is not None and inlier_mask is not None:
                         inliers = inlier_mask.ravel().astype(bool)
-                        if int(np.sum(inliers)) >= 4:
-                            S_inv = np.diag([1.0 / getattr(self, 'pitch_length_m', 105.0), 1.0 / getattr(self, 'pitch_width_m', 68.0), 1.0]).astype(np.float32)
+                        if int(np.sum(inliers)) >= 5:
+                            S_inv = np.diag([
+                                1.0 / getattr(self, "pitch_length_m", 105.0),
+                                1.0 / getattr(self, "pitch_width_m", 68.0),
+                                1.0,
+                            ]).astype(np.float32)
                             H_new = S_inv @ H_m
                             if self._is_valid_homography(H_new):
                                 H_new = H_new / H_new[2, 2]
-                                err_px = self._compute_reprojection_error_px(H_new, src_pts[inliers], dst_pts[inliers])
+                                err_px = self._compute_reprojection_error_px(
+                                    H_new, src_pts[inliers], dst_pts[inliers]
+                                )
                                 if err_px <= self.max_reproj_error_px:
-                                    self.reprojection_errors_px.append(err_px)
-                                    if not self.has_dynamic_lock:
-                                        self.H = H_new
-                                        self.has_dynamic_lock = True
-                                    else:
-                                        self.H = (1.0 - self.ema_alpha) * self.H + self.ema_alpha * H_new
-                                    self.last_valid_H = self.H.copy()
-                                    self.valid_homography_frames += 1
-                                    small_g = cv2.resize(frame_bgr, (480, max(160, int(self.frame_h * (480.0 / self.frame_w)))))
-                                    self.prev_gray_flow = cv2.cvtColor(small_g, cv2.COLOR_BGR2GRAY)
-                                    inlier_pixels = [detected_pixels[i] for i, ok in enumerate(inliers) if ok]
-                                    return inlier_pixels
+                                    # Filtru de salt maxim (max 15m deplasare a centrului cadrului între 2 cadre)
+                                    jump_ok = True
+                                    if self.has_dynamic_lock and self.H is not None:
+                                        center_pt = np.float32(
+                                            [[[self.frame_w * 0.5, self.frame_h * 0.5]]]
+                                        )
+                                        old_c = cv2.perspectiveTransform(center_pt, self.H)[
+                                            0, 0
+                                        ]
+                                        new_c = cv2.perspectiveTransform(center_pt, H_new)[
+                                            0, 0
+                                        ]
+                                        dist_m = float(np.linalg.norm((new_c - old_c) * scale_m))
+                                        if dist_m > 15.0:
+                                            jump_ok = False
+
+                                    if jump_ok:
+                                        self.reprojection_errors_px.append(err_px)
+                                        if not self.has_dynamic_lock:
+                                            self.H = H_new
+                                            self.has_dynamic_lock = True
+                                        else:
+                                            self.H = (
+                                                             1.0 - self.ema_alpha
+                                                     ) * self.H + self.ema_alpha * H_new
+                                        self.last_valid_H = self.H.copy()
+                                        self.valid_homography_frames += 1
+                                        small_g = cv2.resize(
+                                            frame_bgr,
+                                            (
+                                                480,
+                                                max(
+                                                    160,
+                                                    int(self.frame_h * (480.0 / self.frame_w)),
+                                                ),
+                                            ),
+                                        )
+                                        self.prev_gray_flow = cv2.cvtColor(
+                                            small_g, cv2.COLOR_BGR2GRAY
+                                        )
+                                        inlier_pixels = [
+                                            detected_pixels[i]
+                                            for i, ok in enumerate(inliers)
+                                            if ok
+                                        ]
+                                        return inlier_pixels
 
         # 2. Fallback intermediar: propagare prin Optical Flow din ultima homografie validă
         if self.has_dynamic_lock and self.kp_model is not None:
@@ -836,7 +884,7 @@ def render_live_radar_frame(
         overlay = radar.copy()
         cv2.rectangle(overlay, (m_x, m_y), (rw - m_x, rh - m_y), (15, 15, 15), -1)
         radar = cv2.addWeighted(overlay, 0.45, radar, 0.55, 0)
-        msg = f"PAUZA RADAR ({pause_reason}) — Pozitii inghetate"
+        msg = f"PAUZA RADAR ({pause_reason})  Pozitii inghetate"
         cv2.putText(radar, msg, (rw // 2 - 220, rh // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 230, 255), 2)
     elif attacking_team:
         cv2.putText(radar, f"FAZA ATAC: {attacking_team[:18]}", (rw - 295, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 230, 255), 1)
