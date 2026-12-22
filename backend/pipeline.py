@@ -710,19 +710,25 @@ class VideoAnalysisPipeline:
                             (b_nx - current_ball_norm[0]) * pitch_len_m,
                             (b_ny - current_ball_norm[1]) * pitch_wid_m
                         ))
-                    has_ball_control = (dist_ball_player_m <= kin_cfg["control_m"]) or (best_d < max(45.0, video_info.width * 0.042))
+                    has_ball_control = (
+                            (dist_ball_player_m <= max(kin_cfg["control_m"] * 1.4, 3.2))
+                            or (best_d < max(65.0, video_info.width * 0.055))
+                    )
 
                     if has_ball_control and best_tid is not None:
                         if last_ball_owner is not None:
                             prev_team, prev_tid, prev_f, prev_ox, prev_oy = last_ball_owner
-                            if prev_team == best_team and prev_tid != best_tid and (frame_idx - prev_f) >= int(fps * 0.45):
-                                pass_dist_m = float(np.hypot((b_nx - prev_ox) * pitch_len_m, (b_ny - prev_oy) * pitch_wid_m))
-                                if pass_dist_m >= kin_cfg["min_pass_m"]:
+                            if prev_team == best_team and prev_tid != best_tid and (frame_idx - prev_f) >= int(
+                                    fps * 0.25):
+                                pass_dist_m = float(
+                                    np.hypot((b_nx - prev_ox) * pitch_len_m, (b_ny - prev_oy) * pitch_wid_m))
+                                if pass_dist_m >= min(kin_cfg["min_pass_m"], 2.5):
                                     team_metrics[best_team]["passes"] += 1
                                     long_gain_m = abs(b_nx - prev_ox) * pitch_len_m
-                                    if long_gain_m >= kin_cfg["prog_pass_m"] or pass_dist_m >= (kin_cfg["prog_pass_m"] * 1.35):
+                                    if long_gain_m >= kin_cfg["prog_pass_m"] or pass_dist_m >= (
+                                            kin_cfg["prog_pass_m"] * 1.35):
                                         team_metrics[best_team]["line_breaking_passes"] += 1
-                                    if (frame_idx - last_event_frame["pass"]) >= int(fps * 3.5):
+                                    if (frame_idx - last_event_frame["pass"]) >= int(fps * 1.5):
                                         flk = "Stânga" if b_ny < 0.33 else ("Centru" if b_ny < 0.67 else "Dreapta")
                                         timeline_events.append({
                                             "event_id": len(timeline_events) + 1,
@@ -742,12 +748,18 @@ class VideoAnalysisPipeline:
                         dx_m = (current_ball_norm[0] - prev_ball_norm[0]) * pitch_len_m
                         dy_m = (current_ball_norm[1] - prev_ball_norm[1]) * pitch_wid_m
                         ball_speed_mps = float(np.hypot(dx_m, dy_m)) / max(0.02, dt_sec)
-                        in_goal_zone = (current_ball_norm[0] < 0.16 or current_ball_norm[0] > 0.84)
-                        moving_toward_goal = (current_ball_norm[0] < 0.16 and dx_m < -0.3) or (current_ball_norm[0] > 0.84 and dx_m > 0.3)
-                        in_central_corridor = (0.22 <= current_ball_norm[1] <= 0.78)
-                        if ball_speed_mps > kin_cfg["shot_mps"] and in_goal_zone and moving_toward_goal and in_central_corridor and (frame_idx - last_event_frame["shot"]) >= int(fps * 5):
+
+                        in_goal_zone = (current_ball_norm[0] < 0.24 or current_ball_norm[0] > 0.76)
+                        moving_toward_goal = (current_ball_norm[0] < 0.24 and dx_m < -0.15) or (
+                                    current_ball_norm[0] > 0.76 and dx_m > 0.15)
+                        in_central_corridor = (0.15 <= current_ball_norm[1] <= 0.85)
+                        shot_speed_ok = ball_speed_mps > max(8.0, kin_cfg["shot_mps"] * 0.70)
+
+                        if shot_speed_ok and in_goal_zone and moving_toward_goal and in_central_corridor and (
+                                frame_idx - last_event_frame["shot"]) >= int(fps * 3.0):
                             team_metrics[att_id]["shots"] += 1
-                            flk = "Stânga" if current_ball_norm[1] < 0.33 else ("Centru" if current_ball_norm[1] < 0.67 else "Dreapta")
+                            flk = "Stânga" if current_ball_norm[1] < 0.33 else (
+                                "Centru" if current_ball_norm[1] < 0.67 else "Dreapta")
                             timeline_events.append({
                                 "event_id": len(timeline_events) + 1,
                                 "event_type": ev_labels["shot"],
@@ -759,6 +771,24 @@ class VideoAnalysisPipeline:
                                 "players_count": len(team_norm_x[0]) + len(team_norm_x[1]),
                                 "label": f"🔥 {ev_labels['shot']} ({ts_sec}s) — {resolved_names[att_id]} ({flk})"
                             })
+                            last_event_frame["shot"] = frame_idx
+
+                            # Euristică simplă pentru gol: minge foarte aproape de linia porții în coridorul central
+                            in_goal_mouth = (current_ball_norm[0] <= 0.05 or current_ball_norm[0] >= 0.95) and (
+                                        0.35 <= current_ball_norm[1] <= 0.65)
+                            if in_goal_mouth:
+                                team_metrics[att_id]["goals"] = team_metrics[att_id].get("goals", 0) + 1
+                                timeline_events.append({
+                                    "event_id": len(timeline_events) + 1,
+                                    "event_type": ev_labels.get("goal", "Goal"),
+                                    "frame_index": frame_idx,
+                                    "timestamp_sec": ts_sec,
+                                    "attacking_team": resolved_names[att_id],
+                                    "defending_team": resolved_names[1 - att_id],
+                                    "flank": "Centru",
+                                    "players_count": len(team_norm_x[0]) + len(team_norm_x[1]),
+                                    "label": f"⚽ GOL ({ts_sec}s) — {resolved_names[att_id]}"
+                                })
                             last_event_frame["shot"] = frame_idx
 
                 elif team_norm_x[0] and team_norm_x[1]:
