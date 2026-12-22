@@ -329,7 +329,7 @@ class VideoAnalysisPipeline:
             end_frame = int(min(video_info.total_frames, start_frame + fps * 60 * 15))
 
         total_target_frames = max(1, end_frame - start_frame)
-        frame_stride = max(1, int(frame_skip)) if frame_skip and frame_skip > 0 else max(2, int(round(fps / 10.0)))
+        frame_stride = max(1, int(frame_skip)) if frame_skip and frame_skip > 0 else 1
 
         # 1. Citire automată a tabelei de scor
         sb_info = self.scoreboard_reader.detect_from_video(input_path, start_frame, end_frame)
