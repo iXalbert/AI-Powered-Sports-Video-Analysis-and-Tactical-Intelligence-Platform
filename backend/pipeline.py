@@ -736,11 +736,11 @@ class VideoAnalysisPipeline:
                                 pass_dbg["same_team"] += 1
                                 if prev_tid != best_tid:
                                     pass_dbg["diff_tid_only"] = pass_dbg.get("diff_tid_only", 0) + 1
-                                    if (frame_idx - prev_f) >= int(fps * 0.15):
+                                    if (frame_idx - prev_f) >= 1:
                                         pass_dbg["diff_tid"] += 1
                                         pass_dist_m = float(
                                             np.hypot((b_nx - prev_ox) * pitch_len_m, (b_ny - prev_oy) * pitch_wid_m))
-                                        if pass_dist_m >= min(kin_cfg["min_pass_m"], 1.5):
+                                        if pass_dist_m >= min(kin_cfg["min_pass_m"], 1.0):
                                             pass_dbg["dist_ok"] += 1
                                             team_metrics[best_team]["passes"] += 1
                                             long_gain_m = abs(b_nx - prev_ox) * pitch_len_m
