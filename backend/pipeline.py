@@ -280,6 +280,7 @@ class VideoAnalysisPipeline:
                     sampled += 1
             current_frame += 1
 
+        #print(f"🔎 PASS DEBUG: {pass_dbg}", flush=True)
         cap.release()
         classifier.fit(
             color_hint_0=color_hint_0,
@@ -287,7 +288,6 @@ class VideoAnalysisPipeline:
             scoreboard_lab_0=scoreboard_lab_0,
             scoreboard_lab_1=scoreboard_lab_1
         )
-        #print(f"🔎 PASS DEBUG: {pass_dbg}", flush=True)
 
         return classifier
 
@@ -910,6 +910,7 @@ class VideoAnalysisPipeline:
             if progress_callback and processed_count % 15 == 0:
                 progress_callback(20 + int(((frame_idx - start_frame) / total_target_frames) * 70))
 
+        print(f"🔎 PASS DEBUG: {pass_dbg}", flush=True)
         cap.release()
         out.release()
 
@@ -1211,7 +1212,7 @@ def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
         if combined.shape[1] != out_w or combined.shape[0] != out_h:
             combined = cv2.resize(combined, (out_w, out_h))
         out.write(combined)
-
+    #print(f"🔎 PASS DEBUG: {pass_dbg}", flush=True)
     cap.release()
     out.release()
 
