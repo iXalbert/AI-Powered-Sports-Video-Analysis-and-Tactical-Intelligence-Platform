@@ -523,20 +523,28 @@ class VideoAnalysisPipeline:
             if cached_tracks is not None and frame_idx in cached_tracks:
                 p_xyxy_arr, p_tids_arr, b_xyxy_arr, b_conf_arr = cached_tracks[frame_idx]
             else:
+                ball_conf_floor = min(effective_conf, 0.08)
+                player_conf_floor = max(effective_conf, 0.22)
+
                 results = self.model.track(
                     frame,
                     persist=True,
                     tracker=tracker_name,
                     classes=target_classes,
                     imgsz=1280,
-                    conf=effective_conf,
+                    conf=ball_conf_floor,
                     iou=iou_thresh,
                     device=self.device,
                     verbose=False
                 )[0]
                 all_dets = sv.Detections.from_ultralytics(results)
-                p_dets = all_dets[np.isin(all_dets.class_id, player_class_ids)]
-                b_dets = all_dets[np.isin(all_dets.class_id, ball_class_ids)]
+
+                confs = all_dets.confidence if all_dets.confidence is not None else np.ones(len(all_dets))
+                p_mask = np.isin(all_dets.class_id, player_class_ids) & (confs >= player_conf_floor)
+                b_mask = np.isin(all_dets.class_id, ball_class_ids) & (confs >= ball_conf_floor)
+
+                p_dets = all_dets[p_mask]
+                b_dets = all_dets[b_mask]
 
                 p_xyxy_arr = p_dets.xyxy
                 p_tids_arr = p_dets.tracker_id if p_dets.tracker_id is not None else np.array([None] * len(p_xyxy_arr))
