@@ -734,31 +734,34 @@ class VideoAnalysisPipeline:
                             prev_team, prev_tid, prev_f, prev_ox, prev_oy = last_ball_owner
                             if prev_team == best_team:
                                 pass_dbg["same_team"] += 1
-                                if prev_tid != best_tid and (frame_idx - prev_f) >= int(fps * 0.25):
-                                    pass_dbg["diff_tid"] += 1
-                                    pass_dist_m = float(
-                                        np.hypot((b_nx - prev_ox) * pitch_len_m, (b_ny - prev_oy) * pitch_wid_m))
-                                    if pass_dist_m >= min(kin_cfg["min_pass_m"], 1.5):
-                                        pass_dbg["dist_ok"] += 1
-                                        team_metrics[best_team]["passes"] += 1
-                                        long_gain_m = abs(b_nx - prev_ox) * pitch_len_m
-                                        if long_gain_m >= kin_cfg["prog_pass_m"] or pass_dist_m >= (
-                                                kin_cfg["prog_pass_m"] * 1.35):
-                                            team_metrics[best_team]["line_breaking_passes"] += 1
-                                        if (frame_idx - last_event_frame["pass"]) >= int(fps * 1.5):
-                                            flk = "Stânga" if b_ny < 0.33 else ("Centru" if b_ny < 0.67 else "Dreapta")
-                                            timeline_events.append({
-                                                "event_id": len(timeline_events) + 1,
-                                                "event_type": ev_labels["pass"],
-                                                "frame_index": frame_idx,
-                                                "timestamp_sec": ts_sec,
-                                                "attacking_team": resolved_names[best_team],
-                                                "defending_team": resolved_names[1 - best_team],
-                                                "flank": flk,
-                                                "players_count": len(team_norm_x[0]) + len(team_norm_x[1]),
-                                                "label": f"{ev_labels['pass']} ({ts_sec}s, {round(pass_dist_m, 1)}m) — {resolved_names[best_team]} pe {flk}"
-                                            })
-                                            last_event_frame["pass"] = frame_idx
+                                if prev_tid != best_tid:
+                                    pass_dbg["diff_tid_only"] = pass_dbg.get("diff_tid_only", 0) + 1
+                                    if (frame_idx - prev_f) >= int(fps * 0.15):
+                                        pass_dbg["diff_tid"] += 1
+                                        pass_dist_m = float(
+                                            np.hypot((b_nx - prev_ox) * pitch_len_m, (b_ny - prev_oy) * pitch_wid_m))
+                                        if pass_dist_m >= min(kin_cfg["min_pass_m"], 1.5):
+                                            pass_dbg["dist_ok"] += 1
+                                            team_metrics[best_team]["passes"] += 1
+                                            long_gain_m = abs(b_nx - prev_ox) * pitch_len_m
+                                            if long_gain_m >= kin_cfg["prog_pass_m"] or pass_dist_m >= (
+                                                    kin_cfg["prog_pass_m"] * 1.35):
+                                                team_metrics[best_team]["line_breaking_passes"] += 1
+                                            if (frame_idx - last_event_frame["pass"]) >= int(fps * 1.5):
+                                                flk = "Stânga" if b_ny < 0.33 else (
+                                                    "Centru" if b_ny < 0.67 else "Dreapta")
+                                                timeline_events.append({
+                                                    "event_id": len(timeline_events) + 1,
+                                                    "event_type": ev_labels["pass"],
+                                                    "frame_index": frame_idx,
+                                                    "timestamp_sec": ts_sec,
+                                                    "attacking_team": resolved_names[best_team],
+                                                    "defending_team": resolved_names[1 - best_team],
+                                                    "flank": flk,
+                                                    "players_count": len(team_norm_x[0]) + len(team_norm_x[1]),
+                                                    "label": f"{ev_labels['pass']} ({ts_sec}s, {round(pass_dist_m, 1)}m) — {resolved_names[best_team]} pe {flk}"
+                                                })
+                                                last_event_frame["pass"] = frame_idx
                         last_ball_owner = (best_team, best_tid, frame_idx, b_nx, b_ny)
 
                     if prev_ball_norm is not None and current_ball_norm is not None:
