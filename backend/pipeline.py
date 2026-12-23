@@ -724,8 +724,8 @@ class VideoAnalysisPipeline:
                             (b_ny - current_ball_norm[1]) * pitch_wid_m
                         ))
                     has_ball_control = (
-                            (dist_ball_player_m <= max(kin_cfg["control_m"] * 1.4, 3.2))
-                            or (best_d < max(65.0, video_info.width * 0.075))
+                            (dist_ball_player_m <= max(kin_cfg["control_m"] * 1.8, 4,0))
+                            or (best_d < max(85.0, video_info.width * 0.095))
                     )
 
                     if has_ball_control and best_tid is not None:
@@ -747,7 +747,7 @@ class VideoAnalysisPipeline:
                                             if long_gain_m >= kin_cfg["prog_pass_m"] or pass_dist_m >= (
                                                     kin_cfg["prog_pass_m"] * 1.35):
                                                 team_metrics[best_team]["line_breaking_passes"] += 1
-                                            if (frame_idx - last_event_frame["pass"]) >= int(fps * 1.5):
+                                            if (frame_idx - last_event_frame["pass"]) >= int(fps * 0.6):
                                                 flk = "Stânga" if b_ny < 0.33 else (
                                                     "Centru" if b_ny < 0.67 else "Dreapta")
                                                 timeline_events.append({
