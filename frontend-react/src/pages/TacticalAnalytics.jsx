@@ -348,7 +348,12 @@ export default function TacticalAnalytics({ activeSessionData, onNavigate }) {
               <div className="aspect-[16/10] bg-[#0B111E] border border-gray-800 rounded-lg overflow-hidden flex items-center justify-center">
                 {visuals.heatmap_team_0_url ? (
                   <img
-                    src={`${getApiUrl()}${visuals.heatmap_team_0_url}`}
+                    // linia 351
+                    src={
+                        visuals.heatmap_team_0_url.startsWith("http")
+                        ? visuals.heatmap_team_0_url
+                        : `${getApiUrl()}${visuals.heatmap_team_0_url}`
+                    }
                     alt="Heatmap Team 1"
                     className="w-full h-full object-cover"
                   />
@@ -365,7 +370,12 @@ export default function TacticalAnalytics({ activeSessionData, onNavigate }) {
               <div className="aspect-[16/10] bg-[#0B111E] border border-gray-800 rounded-lg overflow-hidden flex items-center justify-center">
                 {visuals.heatmap_team_1_url ? (
                   <img
-                    src={`${getApiUrl()}${visuals.heatmap_team_1_url}`}
+                   // linia 368
+                    src={
+                        visuals.heatmap_team_1_url.startsWith("http")
+                        ? visuals.heatmap_team_1_url
+                        : `${getApiUrl()}${visuals.heatmap_team_1_url}`
+                    }
                     alt="Heatmap Team 2"
                     className="w-full h-full object-cover"
                   />

@@ -113,12 +113,28 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
   const t1 = stats.teams?.["1"] || { name: "Team B", jersey_hex: "#F3F4F6", attacking_share_pct: 46 };
   const timelineEvents = stats.timeline_events || [];
   const startOffset = stats.video_info?.start_sec || 0;
-  const videoUrl = visuals.video_url ? `${getApiUrl()}${visuals.video_url}` : "";
+  const videoUrl = visuals.video_url
+    ? visuals.video_url.startsWith("http")
+      ? visuals.video_url
+      : `${getApiUrl()}${visuals.video_url}`
+    : "";
 
-  // Căutăm cadrul real din tracking_data.json sincronizat cu secunda curentă (sau fallback la preview dacă nu există)
-  const { teamAPlayers, teamBPlayers, ballPos, prevBallPos, ballDistToGoal, isRealTelemetry, activePhaseTeam } = useMemo(() => {
+  const {
+    teamAPlayers,
+    teamBPlayers,
+    ballPos,
+    prevBallPos,
+    ballTrail,
+    ballDistToGoal,
+    isRealTelemetry,
+    activePhaseTeam,
+    liveEvent,
+  } = useMemo(() => {
+    const targetSec = startOffset + currentTime;
+    const currentEv =
+      timelineEvents.find((ev) => Math.abs((ev.timestamp_sec || 0) - targetSec) <= 1.2) || null;
+
     if (trackingFrames.length > 0) {
-      const targetSec = startOffset + currentTime;
       let bestIdx = 0;
       let bestDiff = Infinity;
       for (let i = 0; i < trackingFrames.length; i++) {
@@ -164,79 +180,53 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
         else if (p.team_id === 1) bList.push(item);
       });
 
-      const bNorm = frame?.ball_norm;
-      const prevBNorm = prevFrame?.ball_norm;
-      const bPos = bNorm
-        ? { x: Math.max(2, Math.min(98, bNorm[0] * 100)), y: Math.max(3, Math.min(97, bNorm[1] * 100)) }
-        : { x: 50, y: 50 };
-      const pbPos = prevBNorm
-        ? { x: Math.max(2, Math.min(98, prevBNorm[0] * 100)), y: Math.max(3, Math.min(97, prevBNorm[1] * 100)) }
-        : { x: bPos.x - 4, y: bPos.y + 3 };
+      // Colectăm ultimele poziții valide ale mingii (fără teleportare la 50,50)
+      const trail = [];
+      const lookbackStart = Math.max(0, bestIdx - 25);
+      for (let i = lookbackStart; i <= bestIdx; i++) {
+        const bn = trackingFrames[i]?.ball_norm;
+        if (bn) {
+          trail.push({
+            x: Math.max(2, Math.min(98, bn[0] * 100)),
+            y: Math.max(3, Math.min(97, bn[1] * 100)),
+          });
+        }
+      }
 
-      const bxMeters = (bPos.x / 100) * 105;
-      const byMeters = (bPos.y / 100) * 68;
+      const bPos = trail.length > 0 ? trail[trail.length - 1] : null;
+      const pbPos = trail.length > 1 ? trail[trail.length - 2] : bPos;
+
+      const bxMeters = bPos ? (bPos.x / 100) * 105 : 52.5;
+      const byMeters = bPos ? (bPos.y / 100) * 68 : 34;
       const dLeft = Math.hypot(bxMeters - 0, byMeters - 34);
       const dRight = Math.hypot(105 - bxMeters, byMeters - 34);
-      const distMeters = Math.min(dLeft, dRight).toFixed(1);
+      const distMeters = bPos ? Math.min(dLeft, dRight).toFixed(1) : "—";
 
       return {
         teamAPlayers: aList,
         teamBPlayers: bList,
         ballPos: bPos,
         prevBallPos: pbPos,
+        ballTrail: trail.slice(-12),
         ballDistToGoal: distMeters,
         isRealTelemetry: true,
         activePhaseTeam: frame?.attacking_team || null,
+        liveEvent: currentEv,
       };
     }
 
-    // Fallback demonstrativ doar dacă tracking_data.json lipsește
-    const phase = currentTime * 0.45;
-    const shiftX = Math.sin(phase) * 8;
-    const shiftY = Math.cos(phase * 0.7) * 5;
-
-    const baseA = [
-      { id: 1, x: 7, y: 50, gk: true, vx: 0, vy: 0 },
-      { id: 2, x: 24 + shiftX * 0.6, y: 18 + shiftY, gk: false, vx: 1.5, vy: -0.8 },
-      { id: 4, x: 22 + shiftX * 0.6, y: 40 + shiftY, gk: false, vx: 1.2, vy: 0.4 },
-      { id: 5, x: 22 + shiftX * 0.6, y: 62 + shiftY, gk: false, vx: 1.1, vy: -0.3 },
-      { id: 3, x: 25 + shiftX * 0.6, y: 84 + shiftY, gk: false, vx: 1.6, vy: 0.7 },
-      { id: 8, x: 38 + shiftX, y: 28 + shiftY, gk: false, vx: 2.2, vy: -0.5 },
-      { id: 6, x: 35 + shiftX, y: 50 + shiftY, gk: false, vx: 1.8, vy: 0.2 },
-      { id: 10, x: 42 + shiftX, y: 72 + shiftY, gk: false, vx: 2.4, vy: -0.9 },
-      { id: 11, x: 52 + shiftX * 1.2, y: 20 + shiftY, gk: false, vx: 2.8, vy: 0.6 },
-      { id: 9, x: 55 + shiftX * 1.2, y: 50 + shiftY, gk: false, vx: 3.1, vy: -0.4 },
-      { id: 7, x: 51 + shiftX * 1.2, y: 80 + shiftY, gk: false, vx: 2.7, vy: 0.5 },
-    ];
-
-    const baseB = [
-      { id: 13, x: 93, y: 50, gk: true, vx: 0, vy: 0 },
-      { id: 2, x: 76 + shiftX * 0.6, y: 20 - shiftY, gk: false, vx: -1.4, vy: 0.6 },
-      { id: 4, x: 78 + shiftX * 0.6, y: 42 - shiftY, gk: false, vx: -1.1, vy: -0.3 },
-      { id: 5, x: 78 + shiftX * 0.6, y: 60 - shiftY, gk: false, vx: -1.2, vy: 0.4 },
-      { id: 3, x: 75 + shiftX * 0.6, y: 82 - shiftY, gk: false, vx: -1.5, vy: -0.5 },
-      { id: 14, x: 63 + shiftX, y: 30 - shiftY, gk: false, vx: -2.0, vy: 0.7 },
-      { id: 8, x: 65 + shiftX, y: 52 - shiftY, gk: false, vx: -1.7, vy: -0.2 },
-      { id: 21, x: 62 + shiftX, y: 74 - shiftY, gk: false, vx: -2.1, vy: 0.8 },
-      { id: 17, x: 49 + shiftX * 1.1, y: 24 - shiftY, gk: false, vx: -2.5, vy: -0.6 },
-      { id: 19, x: 46 + shiftX * 1.1, y: 50 - shiftY, gk: false, vx: -2.9, vy: 0.4 },
-      { id: 20, x: 48 + shiftX * 1.1, y: 76 - shiftY, gk: false, vx: -2.4, vy: -0.5 },
-    ];
-
-    const bx = Math.max(8, Math.min(92, 50 + Math.sin(phase * 1.3) * 24));
-    const by = Math.max(10, Math.min(90, 50 + Math.cos(phase * 1.1) * 26));
-    const distMeters = (((100 - bx) / 100) * 105).toFixed(1);
-
     return {
-      teamAPlayers: baseA,
-      teamBPlayers: baseB,
-      ballPos: { x: bx, y: by },
-      prevBallPos: { x: bx - 6, y: by + 4 },
-      ballDistToGoal: distMeters,
+      teamAPlayers: [],
+      teamBPlayers: [],
+      ballPos: null,
+      prevBallPos: null,
+      ballTrail: [],
+      ballDistToGoal: "—",
       isRealTelemetry: false,
       activePhaseTeam: null,
+      liveEvent: currentEv,
     };
-  }, [trackingFrames, currentTime, startOffset]);
+  }, [trackingFrames, currentTime, startOffset, timelineEvents]);
 
   const hullA = useMemo(() => computeConvexHull(teamAPlayers.filter((p) => !p.gk)), [teamAPlayers]);
   const hullB = useMemo(() => computeConvexHull(teamBPlayers.filter((p) => !p.gk)), [teamBPlayers]);
@@ -262,7 +252,7 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
   };
 
   const changeSpeed = () => {
-    const speeds = [1, 1.5, 0.5];
+    const speeds = [1, 1.5, 0.5, 0.25];
     const next = speeds[(speeds.indexOf(playbackRate) + 1) % speeds.length];
     setPlaybackRate(next);
     if (videoRef.current) videoRef.current.playbackRate = next;
@@ -354,16 +344,27 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
 
           <div className="relative w-full aspect-video bg-black rounded-xl overflow-hidden border border-gray-800">
             {videoUrl ? (
-              <video
-                ref={videoRef}
-                src={videoUrl}
-                onTimeUpdate={(e) => setCurrentTime(e.target.currentTime)}
-                onLoadedMetadata={(e) => setDuration(e.target.duration || 30)}
-                onPlay={() => setIsPlaying(true)}
-                onPause={() => setIsPlaying(false)}
-                controls
-                className="w-full h-full object-contain"
-              />
+              <>
+                <video
+                  ref={videoRef}
+                  src={videoUrl}
+                  onTimeUpdate={(e) => setCurrentTime(e.target.currentTime)}
+                  onLoadedMetadata={(e) => setDuration(e.target.duration || 30)}
+                  onPlay={() => setIsPlaying(true)}
+                  onPause={() => setIsPlaying(false)}
+                  controls
+                  className="w-full h-full object-contain"
+                />
+                {liveEvent && (
+                  <div className="pointer-events-none absolute top-3 left-3 flex items-center gap-2 bg-[#0B111E]/90 border border-emerald-500/40 px-3 py-1.5 rounded-lg text-xs text-white shadow-lg">
+                    <span
+                      className="w-2 h-2 rounded-full animate-pulse"
+                      style={{ backgroundColor: getEventColor(liveEvent.label) }}
+                    />
+                    <span className="font-medium">{liveEvent.label}</span>
+                  </div>
+                )}
+              </>
             ) : (
               <div className="w-full h-full flex items-center justify-center text-xs text-gray-500">
                 Videoclipul adnotat nu este disponibil pentru această sesiune.
@@ -554,15 +555,28 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
                   );
                 })}
 
+              {/* Ball Motion Trail */}
+              {toggles.vectors && ballTrail.length > 1 && (
+                <polyline
+                  points={ballTrail.map((p) => `${(p.x / 100) * 101 + 2},${(p.y / 100) * 64 + 2}`).join(" ")}
+                  fill="none"
+                  stroke="#FACC15"
+                  strokeWidth="0.6"
+                  strokeOpacity="0.45"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+
               {/* Ball Pass Vector */}
-              {toggles.vectors && (
+              {toggles.vectors && ballPos && prevBallPos && (
                 <line
                   x1={(prevBallPos.x / 100) * 101 + 2}
                   y1={(prevBallPos.y / 100) * 64 + 2}
                   x2={(ballPos.x / 100) * 101 + 2}
                   y2={(ballPos.y / 100) * 64 + 2}
                   stroke="#FACC15"
-                  strokeWidth="0.55"
+                  strokeWidth="0.65"
                   strokeDasharray="1,0.8"
                 />
               )}
@@ -628,26 +642,28 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
               })}
 
               {/* Ball Possession Halo */}
-              {toggles.possession && (
+              {toggles.possession && ballPos && (
                 <circle
                   cx={(ballPos.x / 100) * 101 + 2}
                   cy={(ballPos.y / 100) * 64 + 2}
-                  r="3.4"
+                  r={liveEvent ? "4.6" : "3.4"}
                   fill="rgba(250, 204, 21, 0.2)"
-                  stroke="#FACC15"
-                  strokeWidth="0.3"
+                  stroke={liveEvent ? getEventColor(liveEvent.label) : "#FACC15"}
+                  strokeWidth="0.35"
                 />
               )}
 
               {/* Ball */}
-              <circle
-                cx={(ballPos.x / 100) * 101 + 2}
-                cy={(ballPos.y / 100) * 64 + 2}
-                r="1.4"
-                fill="#FACC15"
-                stroke="#0B111E"
-                strokeWidth="0.35"
-              />
+              {ballPos && (
+                <circle
+                  cx={(ballPos.x / 100) * 101 + 2}
+                  cy={(ballPos.y / 100) * 64 + 2}
+                  r="1.4"
+                  fill="#FACC15"
+                  stroke="#0B111E"
+                  strokeWidth="0.35"
+                />
+              )}
             </svg>
 
             {toggles.possession && activePhaseTeam && (
