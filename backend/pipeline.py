@@ -724,7 +724,7 @@ class VideoAnalysisPipeline:
                             (b_ny - current_ball_norm[1]) * pitch_wid_m
                         ))
                     has_ball_control = (
-                            (dist_ball_player_m <= max(kin_cfg["control_m"] * 1.8, 4,0))
+                            (dist_ball_player_m <= max(kin_cfg["control_m"] * 1.8, 4.0))
                             or (best_d < max(85.0, video_info.width * 0.095))
                     )
 
@@ -810,24 +810,6 @@ class VideoAnalysisPipeline:
                                 })
                             last_event_frame["shot"] = frame_idx
 
-                            # Euristică simplă pentru gol: minge foarte aproape de linia porții în coridorul central
-                            in_goal_mouth = (current_ball_norm[0] <= 0.05 or current_ball_norm[0] >= 0.95) and (
-                                        0.35 <= current_ball_norm[1] <= 0.65)
-                            if in_goal_mouth:
-                                team_metrics[att_id]["goals"] = team_metrics[att_id].get("goals", 0) + 1
-                                timeline_events.append({
-                                    "event_id": len(timeline_events) + 1,
-                                    "event_type": ev_labels.get("goal", "Goal"),
-                                    "frame_index": frame_idx,
-                                    "timestamp_sec": ts_sec,
-                                    "attacking_team": resolved_names[att_id],
-                                    "defending_team": resolved_names[1 - att_id],
-                                    "flank": "Centru",
-                                    "players_count": len(team_norm_x[0]) + len(team_norm_x[1]),
-                                    "label": f"⚽ GOL ({ts_sec}s) — {resolved_names[att_id]}"
-                                })
-                            last_event_frame["shot"] = frame_idx
-
                 elif team_norm_x[0] and team_norm_x[1]:
                     spread_0 = max(team_norm_x[0]) - min(team_norm_x[0])
                     spread_1 = max(team_norm_x[1]) - min(team_norm_x[1])
@@ -879,11 +861,16 @@ class VideoAnalysisPipeline:
                     last_event_frame["chance"] = frame_idx
 
                 frozen_radar_players = frame_record["players"]
-                frozen_radar_ball = current_ball_norm
+                #frozen_radar_ball = current_ball_norm
+                if current_ball_norm is not None:
+                    frozen_radar_ball = current_ball_norm
+                elif ball_missing_streak > 15:
+                    frozen_radar_ball = None
                 frozen_attacking_team = frame_record["attacking_team"]
 
                 if frame_record["attacking_team"]:
-                    phase_banner = f"[{sport.split(' ')[0].upper()}] ATAC: {frame_record['attacking_team']} ({frame_record['attack_flank'] or '-'})"
+                    flank_txt = (frame_record["attack_flank"] or "-").replace("â", "a").replace("ă", "a").replace("î", "i").replace("ș", "s").replace("ț", "t")
+                    phase_banner = f"[{sport.split(' ')[0].upper()}] ATAC: {frame_record['attacking_team']} ({flank_txt})"
                     cv2.rectangle(annotated, (10, 10), (590, 42), (20, 20, 20), -1)
                     cv2.putText(annotated, phase_banner, (20, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2)
             else:
@@ -1194,7 +1181,8 @@ def rerender_swapped_video(input_path: str, session_dir: str) -> dict:
             frozen_ball = b_norm
             frozen_att = rec.get("attacking_team")
             if rec.get("attacking_team"):
-                phase_banner = f"[{sport.split(' ')[0].upper()}] ATAC: {rec['attacking_team']} ({rec.get('attack_flank') or '-'})"
+                flank_txt = (rec.get("attack_flank") or "-").replace("â", "a").replace("ă", "a").replace("î", "i").replace("ș", "s").replace("ț", "t")
+                phase_banner = f"[{sport.split(' ')[0].upper()}] ATAC: {rec['attacking_team']} ({flank_txt})"
                 cv2.rectangle(annotated, (10, 10), (590, 42), (20, 20, 20), -1)
                 cv2.putText(annotated, phase_banner, (20, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2)
         else:
