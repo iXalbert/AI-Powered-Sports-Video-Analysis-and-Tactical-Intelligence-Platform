@@ -89,6 +89,23 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
     };
   }, [sid]);
 
+    useEffect(() => {
+        let rafId;
+        const syncTime = () => {
+        if (videoRef.current && !videoRef.current.paused) {
+            setCurrentTime(videoRef.current.currentTime);
+        }
+        rafId = requestAnimationFrame(syncTime);
+        };
+        if (isPlaying) {
+        rafId = requestAnimationFrame(syncTime);
+        }
+        return () => {
+        if (rafId) cancelAnimationFrame(rafId);
+        };
+    }, [isPlaying]);
+
+
   if (!activeSessionData) {
     return (
       <div className="bg-[#111827] border border-gray-800 rounded-xl p-10 text-center max-w-xl mx-auto mt-10 space-y-3">
@@ -135,18 +152,22 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
       timelineEvents.find((ev) => Math.abs((ev.timestamp_sec || 0) - targetSec) <= 1.2) || null;
 
     if (trackingFrames.length > 0) {
-      let bestIdx = 0;
-      let bestDiff = Infinity;
-      for (let i = 0; i < trackingFrames.length; i++) {
-        const diff = Math.abs((trackingFrames[i].timestamp_sec || 0) - targetSec);
-        if (diff < bestDiff) {
-          bestDiff = diff;
-          bestIdx = i;
+            let i0 = 0;
+      for (let i = 0; i < trackingFrames.length - 1; i++) {
+        if ((trackingFrames[i].timestamp_sec || 0) <= targetSec) {
+          i0 = i;
+        } else {
+          break;
         }
       }
+      const bestIdx = i0;
+      const f0 = trackingFrames[i0];
+      const f1 = trackingFrames[Math.min(i0 + 1, trackingFrames.length - 1)];
+      const t0s = f0?.timestamp_sec || 0;
+      const t1s = f1?.timestamp_sec || t0s;
+      const alpha = t1s > t0s ? Math.max(0, Math.min(1, (targetSec - t0s) / (t1s - t0s))) : 0;
 
-      const frame = trackingFrames[bestIdx];
-      const prevFrame = bestIdx > 0 ? trackingFrames[bestIdx - 1] : null;
+      const prevFrame = i0 > 0 ? trackingFrames[i0 - 1] : null;
       const prevPlayerMap = new Map();
       if (prevFrame?.players) {
         prevFrame.players.forEach((p) => {
@@ -156,11 +177,18 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
         });
       }
 
+      const f1Map = new Map();
+      (f1?.players || []).forEach((p) => {
+        if (p.track_id != null && p.pitch_norm) f1Map.set(p.track_id, p.pitch_norm);
+      });
+
       const aList = [];
       const bList = [];
-
-      (frame?.players || []).forEach((p) => {
-        const [nx, ny] = p.pitch_norm || [0.5, 0.5];
+      (f0?.players || []).forEach((p) => {
+        const [x0, y0] = p.pitch_norm || [0.5, 0.5];
+        const nextNorm = f1Map.get(p.track_id);
+        const nx = nextNorm ? x0 + (nextNorm[0] - x0) * alpha : x0;
+        const ny = nextNorm ? y0 + (nextNorm[1] - y0) * alpha : y0;
         const px = Math.max(3, Math.min(97, nx * 100));
         const py = Math.max(4, Math.min(96, ny * 100));
         const prev = prevPlayerMap.get(p.track_id);
@@ -175,7 +203,6 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
           vy: Math.max(-7, Math.min(7, vy)),
           gk: false,
         };
-
         if (p.team_id === 0) aList.push(item);
         else if (p.team_id === 1) bList.push(item);
       });
@@ -218,7 +245,7 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
         ballTrail: trail.slice(-12),
         ballDistToGoal: distMeters,
         isRealTelemetry: true,
-        activePhaseTeam: frame?.attacking_team || null,
+        activePhaseTeam: f0?.attacking_team || null,
         liveEvent: currentEv,
       };
     }

@@ -291,6 +291,84 @@ class VideoAnalysisPipeline:
 
         return classifier
 
+    #@staticmethod
+    #def reconcile_goals_with_scoreboard(
+    #        timeline_events: list[dict],
+    #        team_metrics: dict,
+    #        resolved_names: tuple[str, str],
+    #        score_timeline: list[tuple[float, int, int]],
+    #        window_after_sec: float = 25.0
+    #) -> list[dict]:
+
+    @staticmethod
+    def reconcile_goals_with_scoreboard(
+            timeline_events: list[dict],
+            team_metrics: dict,
+            resolved_names: tuple[str, str],
+            score_timeline: list[tuple[float, int, int]],
+            window_after_sec: float = 25.0
+    ) -> list[dict]:
+        if len(score_timeline) < 2:
+            return timeline_events
+
+        # 1. Verifică golurile detectate vizual — dacă scorul nu crește, le trece ca anulate
+        verified_events = []
+        for ev in timeline_events:
+            if "GOL" in str(ev.get("label", "")) or str(ev.get("event_type", "")).lower() == "goal":
+                t_ev = float(ev.get("timestamp_sec", 0.0))
+                att_name = ev.get("attacking_team")
+                att_id = 0 if att_name == resolved_names[0] else 1
+
+                before = [s for s in score_timeline if s[0] <= t_ev + 1.0]
+                after = [s for s in score_timeline if t_ev + 2.0 <= s[0] <= t_ev + window_after_sec]
+                if before and after:
+                    b_s = before[-1][1 + att_id]
+                    a_s = max(s[1 + att_id] for s in after)
+                    if a_s <= b_s:
+                        ev["event_type"] = "Gol anulat / Ocazie mare"
+                        ev["label"] = f"⚠️ GOL ANULAT ({t_ev}s) — {att_name} (scor neschimbat)"
+                        if team_metrics[att_id].get("goals", 0) > 0:
+                            team_metrics[att_id]["goals"] -= 1
+            verified_events.append(ev)
+
+        # 2. Recuperează golurile ratate de detector atunci când scorul crește pe tabelă
+        for i in range(1, len(score_timeline)):
+            t_prev, p0, p1 = score_timeline[i - 1]
+            t_curr, c0, c1 = score_timeline[i]
+            for att_id, (old_s, new_s) in enumerate(((p0, c0), (p1, c1))):
+                if new_s == old_s + 1:
+                    already_has_goal = any(
+                        ("GOL" in str(e.get("label", "")) and "ANULAT" not in str(e.get("label", "")))
+                        and t_prev - 5.0 <= float(e.get("timestamp_sec", 0.0)) <= t_curr + 2.0
+                        and e.get("attacking_team") == resolved_names[att_id]
+                        for e in verified_events
+                    )
+                    if not already_has_goal:
+                        # Caută ultimul șut al echipei în interval ca timestamp de referință
+                        cand_shots = [
+                            e for e in verified_events
+                            if "șut" in str(e.get("event_type", "")).lower()
+                               and t_prev - 5.0 <= float(e.get("timestamp_sec", 0.0)) <= t_curr
+                               and e.get("attacking_team") == resolved_names[att_id]
+                        ]
+                        t_goal = cand_shots[-1]["timestamp_sec"] if cand_shots else round((t_prev + t_curr) * 0.5,
+                                                                                          2)
+                        team_metrics[att_id]["goals"] = team_metrics[att_id].get("goals", 0) + 1
+                        verified_events.append({
+                            "event_id": len(verified_events) + 1,
+                            "event_type": "Goal",
+                            "frame_index": 0,
+                            "timestamp_sec": t_goal,
+                            "attacking_team": resolved_names[att_id],
+                            "defending_team": resolved_names[1 - att_id],
+                            "flank": "Centru",
+                            "players_count": 0,
+                            "label": f"⚽ GOL confirmat de tabelă ({t_goal}s) — {resolved_names[att_id]} ({c0}-{c1})"
+                        })
+
+        verified_events.sort(key=lambda e: float(e.get("timestamp_sec", 0.0)))
+        return verified_events
+
     def process_video(
         self,
         input_path: str,
@@ -903,6 +981,14 @@ class VideoAnalysisPipeline:
         print(f"🔎 PASS DEBUG: {pass_dbg}", flush=True)
         cap.release()
         out.release()
+
+        score_timeline = self.scoreboard_reader.read_score_timeline(
+            input_path, start_frame, end_frame, sample_every_sec=5.0
+        )
+        timeline_events = self.reconcile_goals_with_scoreboard(
+            timeline_events, team_metrics, resolved_names, score_timeline
+        )
+
 
         if cached_tracks is None and new_cache_data:
             try:

@@ -246,3 +246,75 @@ class ScoreboardReader:
             "team_1_color_hint": "Auto-detect",
             "team_1_lab": lab1,
         }
+
+    def read_score_timeline(
+        self,
+        video_path: str,
+        start_frame: int = 0,
+        end_frame: int | None = None,
+        sample_every_sec: float = 5.0
+    ) -> list[tuple[float, int, int]]:
+        """
+        Citește evoluția scorului din colțul de sus al ecranului (ex. '0 - 0' -> '1 - 0')
+        la fiecare `sample_every_sec` secunde, folosind EasyOCR offline.
+        """
+        reader = self._get_easyocr()
+        if reader is None:
+            return []
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            return []
+
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        stop_frame = min(total_frames, end_frame) if end_frame else total_frames
+        step = max(1, int(fps * sample_every_sec))
+
+        timeline: list[tuple[float, int, int]] = []
+        f_idx = start_frame
+
+        while f_idx < stop_frame:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            h, w, _ = frame.shape
+            top_crop = frame[0:int(h * 0.16), 0:w]
+            ocr_hits = reader.readtext(top_crop)
+
+            digits = []
+            for item in ocr_hits:
+                if len(item) < 3:
+                    continue
+                bbox, text, conf = item[0], str(item[1]).strip(), float(item[2])
+                if conf < 0.45:
+                    continue
+                # Acceptă fie "0-1" / "1:0" într-un singur token, fie cifre separate "0" și "1"
+                m_pair = re.fullmatch(r"(\d{1,2})\s*[-:]\s*(\d{1,2})", text)
+                if m_pair:
+                    timeline.append((round(f_idx / fps, 2), int(m_pair.group(1)), int(m_pair.group(2))))
+                    digits = []
+                    break
+                if re.fullmatch(r"\d{1,2}", text):
+                    pts = np.array(bbox, dtype=np.float32).reshape(-1, 2)
+                    x_c = float(np.mean(pts[:, 0]))
+                    y_c = float(np.mean(pts[:, 1]))
+                    val = int(text)
+                    if 0 <= val <= 15:
+                        digits.append((x_c, y_c, val))
+
+            if len(digits) >= 2:
+                digits.sort(key=lambda d: d[0])
+                # Caută două cifre pe aceeași linie orizontală și apropiate (tabela de scor)
+                for i in range(len(digits) - 1):
+                    d0, d1 = digits[i], digits[i + 1]
+                    if abs(d0[1] - d1[1]) < 25 and 10 <= (d1[0] - d0[0]) <= w * 0.18:
+                        timeline.append((round(f_idx / fps, 2), d0[2], d1[2]))
+                        break
+
+            f_idx += step
+
+        cap.release()
+        return timeline

@@ -388,7 +388,7 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
         device: str = "cpu",
         conf_threshold: float = 0.28,
         ema_alpha: float = 0.55,
-        max_reproj_error_px: float = 22.0,
+        max_reproj_error_px: float = 14.0,
         **fallback_kwargs
     ):
         super().__init__(frame_w=frame_w, frame_h=frame_h, **fallback_kwargs)
@@ -658,7 +658,7 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
                         dst_list.append(self.target_keypoints_norm[idx])
                         detected_pixels.append((int(px), int(py)))
 
-                if len(src_list) >= 5:
+                if len(src_list) >= 6:
                     src_pts = np.float32(src_list)
                     dst_pts = np.float32(dst_list)
                     scale_m = np.array(
@@ -674,7 +674,7 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
                     )
                     if H_m is not None and inlier_mask is not None:
                         inliers = inlier_mask.ravel().astype(bool)
-                        if int(np.sum(inliers)) >= 5:
+                        if int(np.sum(inliers)) >= 6:
                             S_inv = np.diag([
                                 1.0 / getattr(self, "pitch_length_m", 105.0),
                                 1.0 / getattr(self, "pitch_width_m", 68.0),
@@ -700,7 +700,7 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
                                             0, 0
                                         ]
                                         dist_m = float(np.linalg.norm((new_c - old_c) * scale_m))
-                                        if dist_m > 15.0:
+                                        if dist_m > 10.0:
                                             jump_ok = False
 
                                     if jump_ok:
