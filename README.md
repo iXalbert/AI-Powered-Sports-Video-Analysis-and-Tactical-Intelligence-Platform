@@ -192,5 +192,3 @@ Platforma include un modul dedicat de evaluare (`backend/benchmark.py` + `ModelB
 * **Analiză Biomecanică și Pose Estimation:** Integrarea estimării scheletului jucătorilor (`YOLOv8-Pose`) pentru detectarea automată a orientării corpului (body orientation), a momentului lovirii mingii și a oboselii musculare.
 * **Procesare Multi-Camera și Streaming Live RTSP/WebRTC:** Suport pentru sincronizarea simultană a mai multor unghiuri de filmare (cameră tactică + cameră din spatele porții) în timp real în timpul meciului.
 ```
-
-Copiază conținutul de mai sus în **`README.md`** în rădăcina proiectului tău din PyCharm și fă `git add README.md && git commit -m "Update comprehensive README with React, 2D telemetry, physical metrics, and Colab GPU setup" && git push` ca să apară actualizat și pe pagina principală a repository-ului tău GitHub.
