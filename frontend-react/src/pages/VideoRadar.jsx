@@ -181,17 +181,25 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
       });
 
       // Colectăm ultimele poziții valide ale mingii (fără teleportare la 50,50)
+      // Colectăm ultimele poziții valide ale mingii, resetând dâra la salturi mari
       const trail = [];
-      const lookbackStart = Math.max(0, bestIdx - 25);
+      const lookbackStart = Math.max(0, bestIdx - 12);
       for (let i = lookbackStart; i <= bestIdx; i++) {
         const bn = trackingFrames[i]?.ball_norm;
-        if (bn) {
-          trail.push({
-            x: Math.max(2, Math.min(98, bn[0] * 100)),
-            y: Math.max(3, Math.min(97, bn[1] * 100)),
-          });
+        if (!bn) continue;
+        const pt = {
+          x: Math.max(2, Math.min(98, bn[0] * 100)),
+          y: Math.max(3, Math.min(97, bn[1] * 100)),
+        };
+        if (trail.length > 0) {
+          const prev = trail[trail.length - 1];
+          if (Math.hypot(pt.x - prev.x, pt.y - prev.y) > 22) {
+            trail.length = 0;
+          }
         }
+        trail.push(pt);
       }
+
 
       const bPos = trail.length > 0 ? trail[trail.length - 1] : null;
       const pbPos = trail.length > 1 ? trail[trail.length - 2] : bPos;

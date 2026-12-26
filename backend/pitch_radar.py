@@ -455,7 +455,9 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
             return False
         cx_m = (mapped[0][0] + mapped[1][0]) * 0.5
         cy_m = (mapped[2][1] + mapped[3][1]) * 0.5
-        return (-0.30 <= cx_m <= 1.30) and (-0.30 <= cy_m <= 1.30)
+        return (-0.10 <= cx_m <= 1.10) and (-0.10 <= cy_m <= 1.10)
+
+        #return (-0.30 <= cx_m <= 1.30) and (-0.30 <= cy_m <= 1.30)
 
     def _propagate_last_H_via_optical_flow(
         self,
@@ -703,13 +705,8 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
 
                                     if jump_ok:
                                         self.reprojection_errors_px.append(err_px)
-                                        if not self.has_dynamic_lock:
-                                            self.H = H_new
-                                            self.has_dynamic_lock = True
-                                        else:
-                                            self.H = (
-                                                             1.0 - self.ema_alpha
-                                                     ) * self.H + self.ema_alpha * H_new
+                                        self.H = H_new
+                                        self.has_dynamic_lock = True
                                         self.last_valid_H = self.H.copy()
                                         self.valid_homography_frames += 1
                                         small_g = cv2.resize(
@@ -936,21 +933,32 @@ def generate_2d_tactical_pitch_map(
     plt.savefig(save_path, dpi=150)
     plt.close()
 
+_ball_reject_streak = 0
+
 def filter_ball_outlier(
     prev_norm: tuple[float, float] | None,
     curr_norm: tuple[float, float] | None,
     pitch_length_m: float = 105.0,
     pitch_width_m: float = 68.0,
     max_step_m: float = 5.5,
+    max_rejects: int = 3,
 ) -> tuple[float, float] | None:
-    """Ignoră detecțiile false ale mingii care sar nerealist (>5.5m într-un cadru) pe radarul 2D."""
+    """Ignoră spike-urile izolate ale mingii, dar acceptă noua poziție după 3 cadre consecutive."""
+    global _ball_reject_streak
     if curr_norm is None:
+        _ball_reject_streak = 0
         return None
     if prev_norm is None:
+        _ball_reject_streak = 0
         return curr_norm
     dx = (curr_norm[0] - prev_norm[0]) * pitch_length_m
     dy = (curr_norm[1] - prev_norm[1]) * pitch_width_m
     dist_m = float(np.hypot(dx, dy))
     if dist_m > max_step_m:
+        _ball_reject_streak += 1
+        if _ball_reject_streak >= max_rejects:
+            _ball_reject_streak = 0
+            return curr_norm
         return prev_norm
+    _ball_reject_streak = 0
     return curr_norm
