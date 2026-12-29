@@ -57,7 +57,13 @@ class ScoreboardReader:
 
     def _get_easyocr(self):
         if self._reader is None and easyocr is not None:
-            self._reader = easyocr.Reader(["en"], gpu=False, verbose=False)
+            use_gpu = False
+            try:
+                import torch
+                use_gpu = torch.cuda.is_available()
+            except Exception:
+                pass
+            self._reader = easyocr.Reader(["en"], gpu=use_gpu, verbose=False)
         return self._reader
 
     def _sample_adjacent_jersey_lab(self, crop_bgr: np.ndarray, bbox) -> np.ndarray | None:
@@ -248,15 +254,15 @@ class ScoreboardReader:
         }
 
     def read_score_timeline(
-        self,
-        video_path: str,
-        start_frame: int = 0,
-        end_frame: int | None = None,
-        sample_every_sec: float = 5.0
+            self,
+            video_path: str,
+            start_frame: int = 0,
+            end_frame: int | None = None,
+            sample_every_sec: float = 8.0
     ) -> list[tuple[float, int, int]]:
         """
-        Citește evoluția scorului din colțul de sus al ecranului (ex. '0 - 0' -> '1 - 0')
-        la fiecare `sample_every_sec` secunde, folosind EasyOCR offline.
+        Citește evoluția scorului din colțul stânga-sus al ecranului (ex. '0-0' -> '1-0')
+        la fiecare `sample_every_sec` secunde, folosind EasyOCR restricționat strict la cifre.
         """
         reader = self._get_easyocr()
         if reader is None:
@@ -281,22 +287,24 @@ class ScoreboardReader:
                 break
 
             h, w, _ = frame.shape
-            top_crop = frame[0:int(h * 0.16), 0:w]
-            ocr_hits = reader.readtext(top_crop)
+            # Crop doar pe zona tabelei (stânga-sus) -> mult mai rapid și fără zgomot
+            top_crop = frame[0:int(h * 0.16), 0:int(w * 0.45)]
+            ocr_hits = reader.readtext(top_crop, allowlist="0123456789-:")
 
             digits = []
             for item in ocr_hits:
                 if len(item) < 3:
                     continue
                 bbox, text, conf = item[0], str(item[1]).strip(), float(item[2])
-                if conf < 0.45:
+                if conf < 0.35:
                     continue
-                # Acceptă fie "0-1" / "1:0" într-un singur token, fie cifre separate "0" și "1"
                 m_pair = re.fullmatch(r"(\d{1,2})\s*[-:]\s*(\d{1,2})", text)
                 if m_pair:
-                    timeline.append((round(f_idx / fps, 2), int(m_pair.group(1)), int(m_pair.group(2))))
-                    digits = []
-                    break
+                    s0, s1 = int(m_pair.group(1)), int(m_pair.group(2))
+                    if 0 <= s0 <= 15 and 0 <= s1 <= 15:
+                        timeline.append((round(f_idx / fps, 2), s0, s1))
+                        digits = []
+                        break
                 if re.fullmatch(r"\d{1,2}", text):
                     pts = np.array(bbox, dtype=np.float32).reshape(-1, 2)
                     x_c = float(np.mean(pts[:, 0]))
@@ -307,10 +315,9 @@ class ScoreboardReader:
 
             if len(digits) >= 2:
                 digits.sort(key=lambda d: d[0])
-                # Caută două cifre pe aceeași linie orizontală și apropiate (tabela de scor)
                 for i in range(len(digits) - 1):
                     d0, d1 = digits[i], digits[i + 1]
-                    if abs(d0[1] - d1[1]) < 25 and 10 <= (d1[0] - d0[0]) <= w * 0.18:
+                    if abs(d0[1] - d1[1]) < 25 and 10 <= (d1[0] - d0[0]) <= int(w * 0.22):
                         timeline.append((round(f_idx / fps, 2), d0[2], d1[2]))
                         break
 
