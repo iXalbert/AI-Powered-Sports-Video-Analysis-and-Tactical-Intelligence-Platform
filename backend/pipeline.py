@@ -532,6 +532,7 @@ class VideoAnalysisPipeline:
         track_team_votes = {}
         clean_id_map = {}
         last_positions = {}
+        last_sprint_frame = {}
         pitch_len_m, pitch_wid_m = get_sport_pitch_dimensions(sport)
         kin_cfg = get_sport_kinematic_thresholds(sport)
         dt_sec = frame_stride / max(1.0, fps)
@@ -759,7 +760,9 @@ class VideoAnalysisPipeline:
                                 p_dists = team_metrics[stable_team]["player_distances"]
                                 p_dists[tid] = p_dists.get(tid, 0.0) + dist_m
                                 if speed_kmh >= kin_cfg["sprint_kmh"]:
-                                    team_metrics[stable_team]["sprints"] += 1
+                                    if (frame_idx - last_sprint_frame.get(tid, -9999)) >= int(fps * 3.0):
+                                        team_metrics[stable_team]["sprints"] += 1
+                                        last_sprint_frame[tid] = frame_idx
                         last_positions[tid] = (nx, ny)
 
                 team_tag = resolved_names[stable_team] if stable_team in (0, 1) else "Ref/GK"
@@ -1025,6 +1028,8 @@ class VideoAnalysisPipeline:
                 "total_distance_km": round(total_dist_m / 1000.0, 2),
                 "sprint_count": tm["sprints"],
                 "ppda_index": ppda_val,
+                "estimated_shots": tm["shots"],
+                "goals": tm.get("goals", 0),
                 "attacking_distribution_pct": {
                     "left": round((tm["zone_counts"]["left"] / z_total) * 100, 1),
                     "center": round((tm["zone_counts"]["center"] / z_total) * 100, 1),
@@ -1155,6 +1160,16 @@ def build_flashscore_tiered_stats(teams_summary: dict, ev_labels: dict, scoreboa
             "away_val": int(t1.get("estimated_shots", 0)),
             "unit": "",
             "note": "Necesită confirmare vizuală VLM/arbitraj pentru diferențierea șut pe poartă vs blocat."
+        },
+        {
+            "key": "goals",
+            "label": "Goluri",
+            "tier": "C",
+            "tier_label": "Nivel C • Validat CV + Tabelă Scor",
+            "home_val": int(t0.get("goals", 0)),
+            "away_val": int(t1.get("goals", 0)),
+            "unit": "",
+            "note": "Detectat vizual pe traiectoria mingii și reconciliat cu tabela de scor TV."
         },
     ]
 
