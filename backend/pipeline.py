@@ -532,6 +532,10 @@ class VideoAnalysisPipeline:
         track_team_votes = {}
         clean_id_map = {}
         last_positions = {}
+        smooth_positions = {}
+        ema_alpha = 0.35
+        def_actions_count = {0: 0, 1: 0}
+        last_def_action_frame = {0: -9999, 1: -9999}
         last_sprint_frame = {}
         pitch_len_m, pitch_wid_m = get_sport_pitch_dimensions(sport)
         kin_cfg = get_sport_kinematic_thresholds(sport)
@@ -742,7 +746,17 @@ class VideoAnalysisPipeline:
                 jersey_num = jersey_recognizer.detect_and_vote(frame, xyxy, tid) if is_tactical else None
                 display_badge = format_player_badge(tid, jersey_num)
 
-                nx, ny = mapper.map_point(cx, by)
+                raw_nx, raw_ny = mapper.map_point(cx, by)
+                if tid is not None and is_tactical:
+                    if tid in smooth_positions:
+                        prev_sx, prev_sy = smooth_positions[tid]
+                        nx = ema_alpha * raw_nx + (1.0 - ema_alpha) * prev_sx
+                        ny = ema_alpha * raw_ny + (1.0 - ema_alpha) * prev_sy
+                    else:
+                        nx, ny = raw_nx, raw_ny
+                    smooth_positions[tid] = (nx, ny)
+                else:
+                    nx, ny = raw_nx, raw_ny
 
                 if is_tactical and stable_team in (0, 1):
                     team_norm_x[stable_team].append(nx)
@@ -759,7 +773,7 @@ class VideoAnalysisPipeline:
                             if dist_m < 14.0 and speed_kmh < kin_cfg["max_human_kmh"]:
                                 p_dists = team_metrics[stable_team]["player_distances"]
                                 p_dists[tid] = p_dists.get(tid, 0.0) + dist_m
-                                if speed_kmh >= kin_cfg["sprint_kmh"]:
+                                if speed_kmh >= kin_cfg["sprint_kmh"] and dist_m >= 0.45:
                                     if (frame_idx - last_sprint_frame.get(tid, -9999)) >= int(fps * 3.0):
                                         team_metrics[stable_team]["sprints"] += 1
                                         last_sprint_frame[tid] = frame_idx
@@ -804,10 +818,27 @@ class VideoAnalysisPipeline:
                             (b_nx - current_ball_norm[0]) * pitch_len_m,
                             (b_ny - current_ball_norm[1]) * pitch_wid_m
                         ))
-                    has_ball_control = (
-                            (dist_ball_player_m <= max(kin_cfg["control_m"] * 1.8, 4.0))
-                            or (best_d < max(85.0, video_info.width * 0.095))
-                    )
+                    if getattr(mapper, "has_dynamic_lock", False) and current_ball_norm is not None:
+                        has_ball_control = dist_ball_player_m <= kin_cfg["control_m"]
+                    else:
+                        has_ball_control = (
+                            (dist_ball_player_m <= max(kin_cfg["control_m"] * 1.4, 3.2))
+                            or (best_d < max(65.0, video_info.width * 0.065))
+                        )
+
+                    # Acțiuni defensive reale pentru PPDA (pressing la < 2.8m de purtătorul mingii)
+                    if has_ball_control and best_team in (0, 1) and current_ball_norm is not None:
+                        def_team = 1 - best_team
+                        if (frame_idx - last_def_action_frame[def_team]) >= int(fps * 1.5):
+                            for _, _, _, d_nx, d_ny in team_pixel_players[def_team]:
+                                d_to_ball_m = float(np.hypot(
+                                    (d_nx - current_ball_norm[0]) * pitch_len_m,
+                                    (d_ny - current_ball_norm[1]) * pitch_wid_m
+                                ))
+                                if d_to_ball_m <= 2.8:
+                                    def_actions_count[def_team] += 1
+                                    last_def_action_frame[def_team] = frame_idx
+                                    break
 
                     if has_ball_control and best_tid is not None:
                         pass_dbg["ctrl"] += 1
@@ -850,11 +881,21 @@ class VideoAnalysisPipeline:
                         dy_m = (current_ball_norm[1] - prev_ball_norm[1]) * pitch_wid_m
                         ball_speed_mps = float(np.hypot(dx_m, dy_m)) / max(0.02, dt_sec)
 
-                        in_goal_zone = (current_ball_norm[0] < 0.24 or current_ball_norm[0] > 0.76)
-                        moving_toward_goal = (current_ball_norm[0] < 0.24 and dx_m < -0.15) or (
-                                    current_ball_norm[0] > 0.76 and dx_m > 0.15)
-                        in_central_corridor = (0.15 <= current_ball_norm[1] <= 0.85)
-                        shot_speed_ok = ball_speed_mps > max(8.0, kin_cfg["shot_mps"] * 0.70)
+                        in_goal_zone = (current_ball_norm[0] < 0.17 or current_ball_norm[0] > 0.83)
+                        goal_x = 0.0 if current_ball_norm[0] < 0.5 else 1.0
+                        vec_ball = np.array([dx_m, dy_m], dtype=np.float32)
+                        vec_goal = np.array([
+                            (goal_x - prev_ball_norm[0]) * pitch_len_m,
+                            (0.5 - prev_ball_norm[1]) * pitch_wid_m
+                        ], dtype=np.float32)
+                        norm_b = float(np.linalg.norm(vec_ball))
+                        norm_g = float(np.linalg.norm(vec_goal))
+                        cos_angle = float(np.dot(vec_ball, vec_goal) / (norm_b * norm_g)) if (
+                                    norm_b > 1e-3 and norm_g > 1e-3) else 0.0
+
+                        moving_toward_goal = cos_angle >= 0.72
+                        in_central_corridor = (0.25 <= current_ball_norm[1] <= 0.75)
+                        shot_speed_ok = ball_speed_mps >= kin_cfg["shot_mps"]
 
                         if shot_speed_ok and in_goal_zone and moving_toward_goal and in_central_corridor and (
                                 frame_idx - last_event_frame["shot"]) >= int(fps * 3.0):
@@ -1013,8 +1054,8 @@ class VideoAnalysisPipeline:
 
             total_dist_m = sum(tm["player_distances"].values())
             opp_passes = max(1, team_metrics[1 - t_id]["passes"])
-            def_actions = max(1, tm["attacking_frames"] // 6)
-            ppda_val = round(min(28.0, max(4.2, (opp_passes * 3.5) / def_actions)), 1)
+            def_actions = max(1, def_actions_count[t_id])
+            ppda_val = round(opp_passes / def_actions, 2)
 
             teams_summary[str(t_id)] = {
                 "name": tm["name"],
