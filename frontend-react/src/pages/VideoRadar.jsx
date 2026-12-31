@@ -4,12 +4,15 @@ import {
   Pause,
   RotateCcw,
   RotateCw,
+  ChevronLeft,
+  ChevronRight,
   CheckSquare,
   Square,
   Activity,
   Video as VideoIcon,
   Crosshair,
 } from "lucide-react";
+
 import { getApiUrl, getTrackingFramesApi } from "../api";
 import { Delaunay } from "d3-delaunay";
 
@@ -350,6 +353,26 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
     setCurrentTime(next);
   };
 
+  const videoFps = stats.video_info?.fps || 25;
+
+  const stepFrame = (dir) => {
+    if (!videoRef.current) return;
+    if (!videoRef.current.paused) {
+      videoRef.current.pause();
+      setIsPlaying(false);
+    }
+    const frameDur = 1 / videoFps;
+    const next = Math.max(0, Math.min(duration, videoRef.current.currentTime + dir * frameDur));
+    videoRef.current.currentTime = next;
+    setCurrentTime(next);
+  };
+
+  const setSpeed = (spd) => {
+    setPlaybackRate(spd);
+    if (videoRef.current) videoRef.current.playbackRate = spd;
+  };
+
+
   const changeSpeed = () => {
     const speeds = [1, 1.5, 0.5, 0.25];
     const next = speeds[(speeds.indexOf(playbackRate) + 1) % speeds.length];
@@ -473,8 +496,8 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
           </div>
 
           {/* Custom Transport Bar */}
-          <div className="flex items-center justify-between bg-[#0B111E] border border-gray-800 rounded-lg px-3 py-2">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0B111E] border border-gray-800 rounded-lg px-3 py-2">
+            <div className="flex items-center gap-1.5">
               <button
                 onClick={togglePlay}
                 className="w-8 h-8 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-gray-950 flex items-center justify-center cursor-pointer"
@@ -489,23 +512,48 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
                 <RotateCcw className="w-4 h-4" />
               </button>
               <button
+                onClick={() => stepFrame(-1)}
+                className="flex items-center px-1.5 py-1 text-[11px] font-mono text-gray-300 hover:text-white rounded hover:bg-gray-800 cursor-pointer"
+                title="-1 frame"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                1f
+              </button>
+              <button
+                onClick={() => stepFrame(1)}
+                className="flex items-center px-1.5 py-1 text-[11px] font-mono text-gray-300 hover:text-white rounded hover:bg-gray-800 cursor-pointer"
+                title="+1 frame"
+              >
+                1f
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+              <button
                 onClick={() => skipSeconds(5)}
                 className="p-1.5 text-gray-400 hover:text-white rounded hover:bg-gray-800 cursor-pointer"
                 title="+5s"
               >
                 <RotateCw className="w-4 h-4" />
               </button>
-              <span className="text-xs font-mono text-gray-300 ml-2">
+              <span className="text-xs font-mono text-gray-300 ml-1.5">
                 {formatTime(currentTime)} / {formatTime(duration)}
               </span>
             </div>
 
-            <button
-              onClick={changeSpeed}
-              className="px-2.5 py-1 rounded bg-[#111827] border border-gray-700 text-xs font-semibold text-gray-200 hover:border-emerald-500 cursor-pointer"
-            >
-              {playbackRate}x
-            </button>
+            <div className="flex items-center gap-1 bg-[#111827] border border-gray-800 rounded-md p-0.5">
+              {[0.25, 0.5, 1, 1.5].map((spd) => (
+                <button
+                  key={spd}
+                  onClick={() => setSpeed(spd)}
+                  className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition ${
+                    playbackRate === spd
+                      ? "bg-emerald-500 text-gray-950"
+                      : "text-gray-400 hover:text-white"
+                  }`}
+                >
+                  {spd}x
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
@@ -884,6 +932,21 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
               );
             })}
           </div>
+
+          <input
+            type="range"
+            min={0}
+            max={Math.max(0.1, duration)}
+            step={1 / videoFps}
+            value={Math.min(currentTime, duration)}
+            onChange={(e) => {
+              const val = Number(e.target.value);
+              setCurrentTime(val);
+              if (videoRef.current) videoRef.current.currentTime = val;
+            }}
+            className="w-full mt-2 accent-emerald-500 cursor-pointer h-1.5 bg-gray-800 rounded-lg"
+          />
+
 
           <div className="flex justify-between text-[11px] font-mono text-gray-500 mt-2">
             <span>{formatTime(startOffset)}</span>

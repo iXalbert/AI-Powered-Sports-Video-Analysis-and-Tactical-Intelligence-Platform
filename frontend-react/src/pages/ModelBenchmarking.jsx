@@ -48,6 +48,12 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
     "bytetrack.yaml",
     "botsort.yaml",
   ]);
+
+  const [selectedTeamMethods, setSelectedTeamMethods] = useState([
+    "cielab",
+    "siglip",
+  ]);
+
   const [device, setDevice] = useState("cuda");
   const [maxFrames, setMaxFrames] = useState(90);
 
@@ -59,6 +65,13 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
   const [gtJson, setGtJson] = useState(SAMPLE_GT);
   const [gtResults, setGtResults] = useState(null);
   const [runningGt, setRunningGt] = useState(false);
+
+  const toggleTeamMethod = (tm) => {
+    setSelectedTeamMethods((prev) =>
+      prev.includes(tm) ? prev.filter((x) => x !== tm) : [...prev, tm]
+    );
+  };
+
 
   if (!activeSessionData) {
     return (
@@ -106,6 +119,7 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
         sessionId: sid,
         models: selectedModels.join(","),
         trackers: selectedTrackers.join(","),
+        teamMethods: selectedTeamMethods.join(","),
         devices: device,
         maxFrames,
       });
@@ -171,12 +185,13 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
   }));
 
   const accuracyChartData = benchResults.map((r) => ({
-    name: `${r.model.split("/").pop().replace(".pt", "")} (${r.tracker})`,
+    name: `${r.model.split("/").pop().replace(".pt", "")} (${r.tracker}/${r.team_method || "cielab"})`,
     Team_Consistency: r.team_consistency_pct,
     Ball_Recall: r.ball_recall_frames_pct,
     Players_Frame: r.avg_players_per_frame,
     Unique_IDs: r.unique_track_ids,
   }));
+
 
   return (
     <div className="space-y-4">
@@ -425,6 +440,7 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
                 <tr className="border-b border-gray-800 text-[11px] text-gray-400 uppercase">
                   <th className="py-2 px-2">Model</th>
                   <th className="py-2 px-2">Tracker</th>
+                  <th className="py-2 px-2">Team Clf</th>
                   <th className="py-2 px-2">FPS</th>
                   <th className="py-2 px-2">Latency</th>
                   <th className="py-2 px-2">Players/Fr</th>
@@ -438,6 +454,7 @@ export default function ModelBenchmarking({ activeSessionData, onNavigate }) {
                   <tr key={i} className="hover:bg-gray-800/30">
                     <td className="py-2 px-2 font-mono text-emerald-400">{r.model.split("/").pop()}</td>
                     <td className="py-2 px-2">{r.tracker}</td>
+                    <td className="py-2 px-2 font-mono text-blue-300">{r.team_method || "cielab"}</td>
                     <td className="py-2 px-2 font-bold text-white">{r.fps}</td>
                     <td className="py-2 px-2">{r.avg_latency_ms} ms</td>
                     <td className="py-2 px-2">{r.avg_players_per_frame}</td>

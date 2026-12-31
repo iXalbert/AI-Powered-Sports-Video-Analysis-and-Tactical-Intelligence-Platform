@@ -197,6 +197,7 @@ def execute_benchmark_task(
     models: list[str],
     trackers: list[str],
     devices: list[str],
+    team_methods: list[str],
     max_frames: int
 ):
     try:
@@ -210,6 +211,7 @@ def execute_benchmark_task(
             models=models,
             trackers=trackers,
             devices=devices,
+            team_methods=team_methods,
             max_frames=max_frames,
             progress_callback=on_prog
         )
@@ -552,7 +554,8 @@ async def start_benchmark(
     models: str = Form("yolov8n.pt,yolov8s.pt,yolo11n.pt,rtdetr-l.pt"),
     trackers: str = Form("bytetrack.yaml,botsort.yaml"),
     devices: str = Form("cuda"),
-    max_frames: int = Form(90)
+    max_frames: int = Form(90),
+    team_methods: str = Form("cielab,siglip"),
 ):
     bench_id = str(uuid.uuid4())[:8]
     video_path = None
@@ -574,6 +577,7 @@ async def start_benchmark(
     model_list = [m.strip() for m in models.split(",") if m.strip()]
     tracker_list = [t.strip() for t in trackers.split(",") if t.strip()]
     device_list = [d.strip().lower() for d in devices.split(",") if d.strip()]
+    team_method_list = [x.strip().lower() for x in team_methods.split(",") if x.strip()] or ["cielab"]
 
     benchmark_jobs[bench_id] = {"status": "queued", "progress": 0, "message": "În așteptare..."}
     background_tasks.add_task(
@@ -583,6 +587,7 @@ async def start_benchmark(
         model_list,
         tracker_list,
         device_list,
+        team_method_list,
         max_frames
     )
     return {"bench_id": bench_id}

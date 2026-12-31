@@ -25,16 +25,17 @@ def _load_model(model_name: str):
 
 
 def run_single_configuration(
-    video_path: str,
-    model_name: str,
-    tracker_name: str,
-    device: str,
-    max_frames: int = 120
+        video_path: str,
+        model_name: str,
+        tracker_name: str,
+        device: str,
+        max_frames: int = 120,
+        team_method: str = "cielab",
 ) -> dict:
     model = _load_model(model_name)
     player_class_ids, ball_class_ids = resolve_sport_class_ids(model)
     target_classes = player_class_ids + ball_class_ids
-    classifier = TeamClassifier(outlier_threshold=72.0)
+    classifier = TeamClassifier(outlier_threshold=72.0, method=team_method, device=device)
 
     cap = cv2.VideoCapture(video_path)
     latencies_ms = []
@@ -144,7 +145,8 @@ def run_single_configuration(
         "avg_confidence": round(float(np.mean(confidences)) if confidences else 0.0, 3),
         "unique_track_ids": len(unique_track_ids),
         "team_silhouette_score": round(sil_score, 3),
-        "team_consistency_pct": round(float(np.mean(consistencies)) if consistencies else 0.0, 1)
+        "team_consistency_pct": round(float(np.mean(consistencies)) if consistencies else 0.0, 1),
+        "team_method": classifier.active_method,
     }
 
 
@@ -228,12 +230,13 @@ def generate_benchmark_artifacts(results: list[dict], output_dir: str = BENCHMAR
 
 
 def run_full_benchmark(
-    video_path: str,
-    models: list[str] = None,
-    trackers: list[str] = None,
-    devices: list[str] = None,
-    max_frames: int = 120,
-    progress_callback=None
+        video_path: str,
+        models: list[str] = None,
+        trackers: list[str] = None,
+        devices: list[str] = None,
+        team_methods: list[str] = None,
+        max_frames: int = 120,
+        progress_callback=None
 ) -> dict:
     if models is None:
         models = ["yolov8n.pt", "yolov8s.pt"]
@@ -241,14 +244,17 @@ def run_full_benchmark(
         trackers = ["bytetrack.yaml"]
     if devices is None:
         devices = ["mps"] if torch.backends.mps.is_available() else ["cpu"]
+    if team_methods is None:
+        team_methods = ["cielab"]
 
-    configs = [(m, t, d) for m in models for t in trackers for d in devices]
+    configs = [(m, t, d, tm) for m in models for t in trackers for d in devices for tm in team_methods]
     all_results = []
 
-    for idx, (m, t, d) in enumerate(configs):
+    for idx, (m, t, d, tm) in enumerate(configs):
         if progress_callback:
-            progress_callback(int((idx / len(configs)) * 90), f"Evaluare {m} + {t.replace('.yaml','')} pe {d.upper()}...")
-        res = run_single_configuration(video_path, m, t, d, max_frames=max_frames)
+            progress_callback(int((idx / len(configs)) * 90),
+                              f"Evaluare {m} + {t.replace('.yaml', '')} + {tm} pe {d.upper()}...")
+        res = run_single_configuration(video_path, m, t, d, max_frames=max_frames, team_method=tm)
         all_results.append(res)
 
     artifacts = generate_benchmark_artifacts(all_results)
