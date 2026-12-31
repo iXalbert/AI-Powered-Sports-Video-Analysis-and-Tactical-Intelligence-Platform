@@ -11,6 +11,7 @@ import {
   Crosshair,
 } from "lucide-react";
 import { getApiUrl, getTrackingFramesApi } from "../api";
+import { Delaunay } from "d3-delaunay";
 
 // Calculează Convex Hull (algoritmul Monotone Chain) pentru punctele jucătorilor pe terenul 2D
 function computeConvexHull(points) {
@@ -53,6 +54,16 @@ function computeHullAreaSqM(hull) {
   return Math.round(Math.abs(area) / 2);
 }
 
+function computePolygonArea(polygon) {
+  if (!polygon || polygon.length < 3) return 0;
+  let area = 0;
+  for (let i = 0; i < polygon.length - 1; i++) {
+    area += polygon[i][0] * polygon[i + 1][1] - polygon[i + 1][0] * polygon[i][1];
+  }
+  return Math.abs(area) / 2;
+}
+
+
 export default function VideoRadar({ activeSessionData, onNavigate }) {
   const videoRef = useRef(null);
   const [currentTime, setCurrentTime] = useState(0);
@@ -68,7 +79,9 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
     ids: true,
     vectors: true,
     possession: true,
+    voronoi: true,
   });
+
 
   const sid = activeSessionData?.session_id;
 
@@ -268,6 +281,57 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
   const hullAreaA = useMemo(() => computeHullAreaSqM(hullA), [hullA]);
   const hullAreaB = useMemo(() => computeHullAreaSqM(hullB), [hullB]);
 
+    const { voronoiCells, pitchControlA, pitchControlB } = useMemo(() => {
+    const allPlayers = [
+      ...teamAPlayers.map((p) => ({
+        x: (p.x / 100) * 101 + 2,
+        y: (p.y / 100) * 64 + 2,
+        team: 0,
+      })),
+      ...teamBPlayers.map((p) => ({
+        x: (p.x / 100) * 101 + 2,
+        y: (p.y / 100) * 64 + 2,
+        team: 1,
+      })),
+    ];
+
+    if (allPlayers.length < 2) {
+      return { voronoiCells: [], pitchControlA: 50, pitchControlB: 50 };
+    }
+
+    const delaunay = Delaunay.from(
+      allPlayers,
+      (d) => d.x,
+      (d) => d.y
+    );
+    const voronoi = delaunay.voronoi([2, 2, 103, 66]);
+
+    const cells = [];
+    let areaA = 0;
+    let areaB = 0;
+
+    allPlayers.forEach((p, i) => {
+      const poly = voronoi.cellPolygon(i);
+      if (!poly) return;
+      const area = computePolygonArea(poly);
+      if (p.team === 0) areaA += area;
+      else areaB += area;
+
+      cells.push({
+        team: p.team,
+        points: poly.map((pt) => `${pt[0].toFixed(2)},${pt[1].toFixed(2)}`).join(" "),
+      });
+    });
+
+    const total = areaA + areaB || 1;
+    return {
+      voronoiCells: cells,
+      pitchControlA: Math.round((areaA / total) * 100),
+      pitchControlB: Math.round((areaB / total) * 100),
+    };
+  }, [teamAPlayers, teamBPlayers]);
+
+
   const togglePlay = () => {
     if (!videoRef.current) return;
     if (videoRef.current.paused) {
@@ -339,6 +403,7 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
             { key: "ids", label: "Show ID Tags" },
             { key: "vectors", label: "Show Velocity Vectors" },
             { key: "possession", label: "Show Possession" },
+            { key: "voronoi", label: "Show Voronoi" },
           ].map((t) => {
             const active = toggles[t.key];
             return (
@@ -533,6 +598,28 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
                 );
               })()}
 
+              {/* Voronoi Pitch Control */}
+              {toggles.voronoi &&
+                voronoiCells.map((cell, idx) => (
+                  <polygon
+                    key={`vor-${idx}`}
+                    points={cell.points}
+                    fill={
+                      cell.team === 0
+                        ? t0.jersey_hex || "#3B82F6"
+                        : t1.jersey_hex || "#F3F4F6"
+                    }
+                    fillOpacity="0.16"
+                    stroke={
+                      cell.team === 0
+                        ? t0.jersey_hex || "#3B82F6"
+                        : t1.jersey_hex || "#E5E7EB"
+                    }
+                    strokeOpacity="0.45"
+                    strokeWidth="0.25"
+                  />
+                ))}
+
               {/* Convex Hull Team A */}
               {toggles.boxes && hullA.length >= 3 && (
                 <polygon
@@ -709,7 +796,7 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
           </div>
 
           {/* 3 Live Tactical Metrics Footer */}
-          <div className="grid grid-cols-3 gap-2 bg-[#0B111E] border border-gray-800 rounded-lg px-3 py-2 text-xs">
+          <div className="grid grid-cols-4 gap-2 bg-[#0B111E] border border-gray-800 rounded-lg px-3 py-2 text-xs">
             <div>
               <span className="text-gray-400 block text-[11px]">Live Possession:</span>
               <span className="font-semibold text-white">
@@ -727,6 +814,13 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
             <div>
               <span className="text-gray-400 block text-[11px]">Distance Ball-to-Goal:</span>
               <span className="font-bold text-amber-400">{ballDistToGoal}m</span>
+            </div>
+            <div>
+              <span className="text-gray-400 block text-[11px]">Pitch Control (Voronoi):</span>
+              <span className="font-semibold text-white">
+                <span className="text-blue-400">{pitchControlA}%</span> |{" "}
+                <span className="text-emerald-400">{pitchControlB}%</span>
+              </span>
             </div>
           </div>
         </div>
