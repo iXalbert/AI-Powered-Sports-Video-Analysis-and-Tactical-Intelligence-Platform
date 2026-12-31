@@ -196,6 +196,37 @@ def draw_pointer_triangle(frame: np.ndarray, x_center: int, y_top: int, color_bg
     cv2.drawContours(frame, [pts], 0, color_bgr, cv2.FILLED)
     cv2.drawContours(frame, [pts], 0, (0, 0, 0), 1, cv2.LINE_AA)
 
+def interpolate_ball_positions(tracking_records: list[dict], max_gap_frames: int = 18) -> int:
+    """Umple golurile scurte unde mingea nu a fost detectată prin interpolare liniară."""
+    n = len(tracking_records)
+    filled = 0
+    last_idx = None
+
+    for i in range(n):
+        rec = tracking_records[i]
+        if rec.get("ball_position") is not None and rec.get("ball_norm") is not None:
+            if last_idx is not None and 1 < (i - last_idx) <= max_gap_frames:
+                p0 = tracking_records[last_idx]["ball_position"]
+                p1 = rec["ball_position"]
+                n0 = tracking_records[last_idx]["ball_norm"]
+                n1 = rec["ball_norm"]
+                span = i - last_idx
+                for k in range(1, span):
+                    alpha = k / span
+                    mid = tracking_records[last_idx + k]
+                    mid["ball_position"] = [
+                        round(p0[0] + alpha * (p1[0] - p0[0]), 2),
+                        round(p0[1] + alpha * (p1[1] - p0[1]), 2),
+                    ]
+                    mid["ball_norm"] = [
+                        round(n0[0] + alpha * (n1[0] - n0[0]), 4),
+                        round(n0[1] + alpha * (n1[1] - n0[1]), 4),
+                    ]
+                    mid["ball_interpolated"] = True
+                    filled += 1
+            last_idx = i
+    return filled
+
 
 class VideoAnalysisPipeline:
     def __init__(self, model_name: str = "yolov8n.pt"):
@@ -678,10 +709,47 @@ class VideoAnalysisPipeline:
                     last_ball_norm = current_ball_norm
                     ball_missing_streak = 0
                     ball_detections_count += 1
-            elif is_tactical and last_ball_pos is not None and ball_missing_streak < 8:
-                current_ball_pos = last_ball_pos
-                current_ball_norm = last_ball_norm
-                ball_missing_streak += 1
+            elif is_tactical and last_ball_pos is not None and ball_missing_streak < 12:
+                # Fallback mini-SAHI: crop 640x640 centrat pe ultima poziție a mingii
+                cx_b, cy_b = int(last_ball_pos[0]), int(last_ball_pos[1])
+                half = 320
+                x1 = max(0, cx_b - half)
+                y1 = max(0, cy_b - half)
+                x2 = min(video_info.width, cx_b + half)
+                y2 = min(video_info.height, cy_b + half)
+                crop = frame[y1:y2, x1:x2]
+                if crop.size > 0:
+                    crop_res = self.model.predict(
+                    crop,
+                    classes=ball_class_ids,
+                    imgsz=640,
+                    conf=0.05,
+                    device=self.device,
+                    verbose=False
+                    )[0]
+                    c_dets = sv.Detections.from_ultralytics(crop_res)
+                    if len(c_dets) > 0:
+                        best_ci = int(np.argmax(c_dets.confidence))
+                        bx1, by1, bx2, by2 = c_dets.xyxy[best_ci]
+                        # Ignoră false positive uriașe (nu poate fi o minge > 45px în 720p)
+                        if (bx2 - bx1) < 45 and (by2 - by1) < 45:
+                            fx = float((bx1 + bx2) / 2 + x1)
+                            fy = float((by1 + by2) / 2 + y1)
+                            raw_b_norm = mapper.map_point(fx, fy)
+                            current_ball_pos = (fx, fy)
+                            current_ball_bbox = np.array([bx1 + x1, by1 + y1, bx2 + x1, by2 + y1])
+                            current_ball_norm = filter_ball_outlier(
+                                last_ball_norm, raw_b_norm,
+                                pitch_length_m=pitch_len_m, pitch_width_m=pitch_wid_m, max_step_m=7.5
+                            )
+                            last_ball_pos = current_ball_pos
+                            last_ball_norm = current_ball_norm
+                            ball_missing_streak = 0
+                            ball_detections_count += 1
+                if current_ball_pos is None:
+                    current_ball_pos = last_ball_pos
+                    current_ball_norm = last_ball_norm
+                    ball_missing_streak += 1
 
             ts_sec = round(frame_idx / fps, 2)
             frame_record = {
@@ -1025,6 +1093,11 @@ class VideoAnalysisPipeline:
         print(f"🔎 PASS DEBUG: {pass_dbg}", flush=True)
         cap.release()
         out.release()
+
+        filled_ball = interpolate_ball_positions(tracking_records, max_gap_frames=18)
+        print(
+            f"⚽ Ball frames: {ball_detections_count} detectate + {filled_ball} interpolate / {tactical_frames_count} cadre tactice",
+            flush=True)
 
         score_timeline = self.scoreboard_reader.read_score_timeline(
             input_path, start_frame, end_frame, sample_every_sec=5.0

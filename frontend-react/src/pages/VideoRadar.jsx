@@ -397,13 +397,15 @@ export default function VideoRadar({ activeSessionData, onNavigate }) {
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   };
 
-  const getEventColor = (label = "") => {
+    const getEventColor = (label = "") => {
     const l = label.toLowerCase();
+    if (l.includes("anulat")) return "#F59E0B";
     if (l.includes("gol") || l.includes("goal")) return "#10B981";
     if (l.includes("șut") || l.includes("shot")) return "#3B82F6";
     if (l.includes("fault") || l.includes("foul")) return "#EF4444";
     return "#F59E0B";
   };
+
 
   return (
     <div className="space-y-5">
