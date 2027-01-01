@@ -90,7 +90,7 @@ def generate_tactical_report(
                         pass
 
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=contents,
             config={"response_mime_type": "application/json"}
         )
@@ -135,7 +135,7 @@ def answer_tactical_question(question: str, stats: dict, report: dict | None = N
             f"Întrebarea utilizatorului: {question}"
         )
         res = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=[prompt]
         )
         return res.text.strip()

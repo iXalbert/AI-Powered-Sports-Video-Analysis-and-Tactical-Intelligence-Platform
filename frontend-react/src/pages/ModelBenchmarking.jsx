@@ -18,6 +18,7 @@ import {
 
 const ALL_BENCH_MODELS = [
   "models/football_yolov8.pt",
+  "models/basketball_yolov8.pt",
   "yolov8n.pt",
   "yolov8s.pt",
   "yolov8m.pt",

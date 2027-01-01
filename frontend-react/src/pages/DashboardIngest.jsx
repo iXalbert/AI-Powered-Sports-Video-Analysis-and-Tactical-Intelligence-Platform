@@ -31,6 +31,7 @@ const SPORTS_LIST = [
 
 const MODELS_LIST = [
   { value: "models/football_yolov8.pt", label: "Custom Football YOLOv8 (Specializat)" },
+  { value: "models/basketball_yolov8.pt", label: "Custom Basketball YOLOv8 (Specializat)" },
   { value: "yolo11n.pt", label: "YOLO11 Nano (Ultra Fast)" },
   { value: "yolo11s.pt", label: "YOLO11 Small (Balanced)" },
   { value: "yolov8n.pt", label: "YOLOv8 Nano" },
