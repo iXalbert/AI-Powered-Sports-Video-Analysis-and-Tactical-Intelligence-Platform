@@ -22,7 +22,11 @@ class TacticalCameraFilter:
         if "handbal" in self.sport or "handball" in self.sport or "tenis (" in self.sport:
             mask = (hue >= 85) & (hue <= 135) & (sat >= 45) & (val >= 45)
         elif "baschet" in self.sport or "basketball" in self.sport or "volei" in self.sport:
-            mask = (hue >= 8) & (hue <= 32) & (sat >= 45) & (val >= 70)
+            # Prinde atât parchetul galben/portocaliu/vopsit, cât și lemnul deschis/bej (sat mică, luminozitate mare)
+            wood_or_yellow = (hue >= 5) & (hue <= 36) & (sat >= 12) & (val >= 110)
+            # Include și vopseaua albastră/verzuie din anumite săli
+            painted_blue = (hue >= 85) & (hue <= 130) & (sat >= 45) & (val >= 60)
+            mask = wood_or_yellow | painted_blue
         elif "hochei" in self.sport or "hockey" in self.sport:
             mask = (sat <= 55) & (val >= 165)
         else:
@@ -67,8 +71,11 @@ class TacticalCameraFilter:
         if not hasattr(self, "_low_player_streak"):
             self._low_player_streak = 0
 
+        is_indoor = any(k in self.sport for k in ("baschet", "basketball", "volei", "handbal", "handball"))
+        min_pitch_ratio = 0.16 if is_indoor else 0.28
+
         # 1. Prea puțin teren vizibil (grafică TV, tranziție scor/logo, tribune, bancă rezerve)
-        if pitch_ratio < 0.28:
+        if pitch_ratio < min_pitch_ratio:
             self._low_player_streak = 0
             return False, "Grafica TV / Margine teren"
 
