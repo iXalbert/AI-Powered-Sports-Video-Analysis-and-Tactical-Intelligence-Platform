@@ -705,7 +705,12 @@ class AutoPitchHomographyMapper(PitchHomographyMapper):
 
                                     if jump_ok:
                                         self.reprojection_errors_px.append(err_px)
-                                        self.H = H_new
+                                        if self.sport_key == "basketball" and self.has_dynamic_lock:
+                                            alpha = 0.35
+                                            self.H = (1.0 - alpha) * self.H + alpha * H_new
+                                            self.H = self.H / self.H[2, 2]
+                                        else:
+                                            self.H = H_new
                                         self.has_dynamic_lock = True
                                         self.last_valid_H = self.H.copy()
                                         self.valid_homography_frames += 1
