@@ -459,11 +459,18 @@ class VideoAnalysisPipeline:
                 t0_name = sb_info["team_0_name"]
             if t1_name.lower().startswith("auto") or t1_name == "Team B":
                 t1_name = sb_info["team_1_name"]
+
+            sb_c0 = sb_info.get("team_0_color_hint", "Auto-detect")
+            sb_c1 = sb_info.get("team_1_color_hint", "Auto-detect")
+            # Dacă ambele echipe au aceeași culoare pe tabelă/siglă, lăsăm auto-detect pe teren
+            if sb_c0 != "Auto-detect" and sb_c0 == sb_c1:
+                sb_c0, sb_c1 = "Auto-detect", "Auto-detect"
+
             if c0_hint == "Auto-detect":
-                c0_hint = sb_info.get("team_0_color_hint", "Auto-detect")
+                c0_hint = sb_c0
                 sb_lab0 = sb_info.get("team_0_lab")
             if c1_hint == "Auto-detect":
-                c1_hint = sb_info.get("team_1_color_hint", "Auto-detect")
+                c1_hint = sb_c1
                 sb_lab1 = sb_info.get("team_1_lab")
 
         if t0_name.lower().startswith("auto"):

@@ -115,6 +115,7 @@ class ScoreboardReader:
     def _detect_with_gemini(self, frame_bgr: np.ndarray) -> dict | None:
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key or genai is None:
+            print("⚠️ [Scoreboard] Lipsește GEMINI_API_KEY sau pachetul google-genai.")
             return None
 
         try:
@@ -125,16 +126,17 @@ class ScoreboardReader:
 
             prompt = (
                 "Inspectează tabela de scor din partea de sus a imaginii. "
-                "Extrage codurile de 3 litere ale celor două echipe (ex. ARS, LEE, BAR, PSG), "
-                "numele complet al fiecărei echipe și culoarea principală a echipamentului afișată pe tabela de scor "
-                "(alege din: Alb, Negru, Roșu, Albastru, Galben, Verde, Portocaliu, Mov). "
+                "Echipele pot fi afișate prin text, abrevieri (ex. ARS, LEE) SAU DOAR PRIN SIGLE/LOGO-URI (fără text). "
+                "Identifică ambele echipe după text sau după siglă, deduce numele lor complet și codul de 3 litere "
+                "(ex. MUN pentru Manchester United, NFO pentru Nottingham Forest), precum și culoarea principală "
+                "(alege din: Alb, Negru, Roșu, Albastru, Galben, Verde, Portocaliu, Mov, Auto-detect). "
                 "Returnează strict JSON: "
                 '{"detected": true, "team_0_abbr": "...", "team_0_name": "...", "team_0_color": "...", '
                 '"team_1_abbr": "...", "team_1_name": "...", "team_1_color": "..."} '
-                "Dacă nu există tabelă de scor vizibilă, returnează {\"detected\": false}."
+                'Dacă nu există tabelă de scor vizibilă, returnează {"detected": false}.'
             )
             resp = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model="gemini-3.5-flash-lite",
                 contents=[
                     types.Part.from_bytes(data=buf.tobytes(), mime_type="image/jpeg"),
                     prompt
@@ -142,9 +144,14 @@ class ScoreboardReader:
                 config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1)
             )
             data = json.loads(resp.text)
-            if data.get("detected") and data.get("team_0_abbr") and data.get("team_1_abbr"):
+            if data.get("detected") and data.get("team_0_name") and data.get("team_1_name"):
+                if not data.get("team_0_abbr"):
+                    data["team_0_abbr"] = data["team_0_name"][:3].upper()
+                if not data.get("team_1_abbr"):
+                    data["team_1_abbr"] = data["team_1_name"][:3].upper()
                 return data
-        except Exception:
+        except Exception as e:
+            print(f"⚠️ [Scoreboard] Eroare Gemini Vision: {e}")
             return None
         return None
 
