@@ -35,6 +35,7 @@ TEAM_ABBR_DB = {
     "CSM": "CSM București", "GJO": "Győri Audi ETO", "MET": "Metz Handball",
     # Baschet (NBA & EuroLeague)
     "LAL": "LA Lakers", "BOS": "Boston Celtics", "GSW": "Golden State Warriors",
+    "GS": "Golden State Warriors", "MIN": "Minnesota Timberwolves",
     "MIA": "Miami Heat", "DEN": "Denver Nuggets", "MIL": "Milwaukee Bucks",
     "DAL": "Dallas Mavericks", "PHX": "Phoenix Suns", "NYK": "New York Knicks",
     "OLY": "Olympiacos", "PAO": "Panathinaikos", "FEN": "Fenerbahçe", "EFS": "Anadolu Efes",
@@ -43,14 +44,14 @@ TEAM_ABBR_DB = {
     "EDM": "Edmonton Oilers", "COL": "Colorado Avalanche", "TBL": "Tampa Bay Lightning",
 }
 
-IGNORED_TOKENS = {"LIVE", "HALF", "GOAL", "TIME", "PEN", "VAR", "EXT", "ADD", "MIN", "MAX", "END", "SET"}
+IGNORED_TOKENS = {"LIVE", "HALF", "GOAL", "TIME", "PEN", "VAR", "EXT", "ADD", "MAX", "END", "SET", "FOULS", "IST", "1ST", "2ND", "3RD", "4TH"}
 
 
 class ScoreboardReader:
     """
-    Citește tabela de scor din colțul/partea de sus a ecranului (hibrid: Gemini Flash dacă există API key,
-    altfel 100% gratuit și offline cu EasyOCR) pentru a extrage codurile de 3 litere (ex. ARS vs LEE, BAR vs PSG)
-    și culorile echipamentelor asociate fiecărei echipe.
+    Citește tabela de scor din partea de sus SAU colțul dreapta-jos (NBA) al ecranului
+    (hibrid: Gemini Flash dacă există API key, altfel 100% gratuit și offline cu EasyOCR)
+    pentru a extrage codurile echipelor și culorile echipamentelor asociate.
     """
     def __init__(self):
         self._reader = None
@@ -67,10 +68,6 @@ class ScoreboardReader:
         return self._reader
 
     def _sample_adjacent_jersey_lab(self, crop_bgr: np.ndarray, bbox) -> np.ndarray | None:
-        """
-        Eșantionează culoarea benzii/accentului grafic din jurul textului de 3 litere (stânga, dreapta sau sub text),
-        ignorând pixelii neutri de fundal (alb pur / negru pur / gri închis).
-        """
         h, w, _ = crop_bgr.shape
         pts = np.array(bbox, dtype=np.float32).reshape(-1, 2)
         x1, x2 = max(0, int(np.min(pts[:, 0]))), min(w, int(np.max(pts[:, 0])))
@@ -97,13 +94,11 @@ class ScoreboardReader:
         sat = hsv[:, :, 1]
         val = hsv[:, :, 2]
 
-        # 1. Căutăm mai întâi pixeli colorați (saturație > 55) — ex. banda roșie ARS, galbenă LEE, albastră BAR
         chromatic_mask = (sat > 55) & (val > 40)
         if np.count_nonzero(chromatic_mask) >= 12:
             pixels = lab[chromatic_mask].astype(np.float32)
             return np.median(pixels, axis=0)
 
-        # 2. Dacă echipamentul e alb sau negru (ex. PSG alb), luăm luminozitatea dominantă din zona de accent
         border_mask = np.ones((ry2 - ry1, rx2 - rx1), dtype=bool)
         border_mask[max(0, y1 - ry1):max(0, y2 - ry1), max(0, x1 - rx1):max(0, x2 - rx1)] = False
         if np.count_nonzero(border_mask) >= 10:
@@ -118,54 +113,73 @@ class ScoreboardReader:
             print("⚠️ [Scoreboard] Lipsește GEMINI_API_KEY sau pachetul google-genai.")
             return None
 
-        try:
-            h, w, _ = frame_bgr.shape
-            top_strip = frame_bgr[0:int(h * 0.25), 0:w]
-            _, buf = cv2.imencode(".jpg", top_strip)
-            client = genai.Client(api_key=api_key)
+        h, w, _ = frame_bgr.shape
+        crops = [
+            ("partea de sus", frame_bgr[0:int(h * 0.25), 0:w]),
+            ("colțul dreapta-jos", frame_bgr[int(h * 0.65):h, int(w * 0.55):w]),
+        ]
+        client = genai.Client(api_key=api_key)
 
-            prompt = (
-                "Inspectează tabela de scor din partea de sus a imaginii. "
-                "Echipele pot fi afișate prin text, abrevieri (ex. ARS, LEE) SAU DOAR PRIN SIGLE/LOGO-URI (fără text). "
-                "Identifică ambele echipe după text sau după siglă, deduce numele lor complet și codul de 3 litere "
-                "(ex. MUN pentru Manchester United, NFO pentru Nottingham Forest), precum și culoarea principală "
-                "(alege din: Alb, Negru, Roșu, Albastru, Galben, Verde, Portocaliu, Mov, Auto-detect). "
-                "Returnează strict JSON: "
-                '{"detected": true, "team_0_abbr": "...", "team_0_name": "...", "team_0_color": "...", '
-                '"team_1_abbr": "...", "team_1_name": "...", "team_1_color": "..."} '
-                'Dacă nu există tabelă de scor vizibilă, returnează {"detected": false}.'
-            )
-            resp = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=[
-                    types.Part.from_bytes(data=buf.tobytes(), mime_type="image/jpeg"),
-                    prompt
-                ],
-                config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1)
-            )
-            data = json.loads(resp.text)
-            if data.get("detected") and data.get("team_0_name") and data.get("team_1_name"):
-                if not data.get("team_0_abbr"):
-                    data["team_0_abbr"] = data["team_0_name"][:3].upper()
-                if not data.get("team_1_abbr"):
-                    data["team_1_abbr"] = data["team_1_name"][:3].upper()
-                return data
-        except Exception as e:
-            print(f"⚠️ [Scoreboard] Eroare Gemini Vision: {e}")
-            return None
+        for zone_label, crop_bgr in crops:
+            try:
+                _, buf = cv2.imencode(".jpg", crop_bgr)
+                prompt = (
+                    f"Inspectează tabela de scor din {zone_label} a imaginii. "
+                    "Echipele pot fi afișate prin text, abrevieri (ex. ARS, LEE, MIN, GS) SAU DOAR PRIN SIGLE/LOGO-URI (fără text). "
+                    "Identifică ambele echipe după text sau după siglă, deduce numele lor complet și codul de 2-3 litere "
+                    "(ex. MUN pentru Manchester United, GSW pentru Golden State Warriors), precum și culoarea principală "
+                    "(alege din: Alb, Negru, Roșu, Albastru, Galben, Verde, Portocaliu, Mov, Auto-detect). "
+                    "Returnează strict JSON: "
+                    '{"detected": true, "team_0_abbr": "...", "team_0_name": "...", "team_0_color": "...", '
+                    '"team_1_abbr": "...", "team_1_name": "...", "team_1_color": "..."} '
+                    'Dacă nu există tabelă de scor vizibilă, returnează {"detected": false}.'
+                )
+                resp = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=[
+                        types.Part.from_bytes(data=buf.tobytes(), mime_type="image/jpeg"),
+                        prompt
+                    ],
+                    config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1)
+                )
+                data = json.loads(resp.text)
+                if data.get("detected") and data.get("team_0_name") and data.get("team_1_name"):
+                    if not data.get("team_0_abbr"):
+                        data["team_0_abbr"] = data["team_0_name"][:3].upper()
+                    if not data.get("team_1_abbr"):
+                        data["team_1_abbr"] = data["team_1_name"][:3].upper()
+                    return data
+            except Exception as e:
+                print(f"⚠️ [Scoreboard] Eroare Gemini Vision ({zone_label}): {e}")
+        return None
+
+    def _scan_crop_with_easyocr(self, reader, crop_bgr: np.ndarray, crop_w: int):
+        ocr_hits = reader.readtext(crop_bgr)
+        candidates = []
+        for item in ocr_hits:
+            if len(item) < 3:
+                continue
+            bbox, text, conf = item[0], item[1], float(item[2])
+            clean = re.sub(r"[^A-Za-z]", "", str(text)).upper()
+            if 2 <= len(clean) <= 3 and clean not in IGNORED_TOKENS and conf >= 0.35:
+                pts = np.array(bbox, dtype=np.float32).reshape(-1, 2)
+                x_center = float(np.mean(pts[:, 0]))
+                lab_col = self._sample_adjacent_jersey_lab(crop_bgr, bbox)
+                candidates.append((x_center, clean, lab_col))
+        candidates.sort(key=lambda item: item[0])
+        if len(candidates) >= 2:
+            c0 = candidates[0]
+            c1 = next((c for c in candidates[1:] if c[1] != c0[1] and (c[0] - c0[0]) < crop_w * 0.65), None)
+            if c1 is not None:
+                return c0, c1
         return None
 
     def detect_from_video(self, video_path: str, start_frame: int = 0, end_frame: int = 400) -> dict | None:
-        """
-        Scanează câteva cadre distribuite în prima parte a videoclipului (pentru a sări peste intro-urile
-        de 5-12 secunde fără tabelă de scor) și extrage echipele + culorile echipamentelor.
-        """
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
             return None
 
         span = max(30, end_frame - start_frame)
-        # Eșantionăm 8 cadre între 10% și 65% din interval (unde tabela TV este deja afișată)
         sample_offsets = [int(span * r) for r in (0.08, 0.14, 0.20, 0.28, 0.36, 0.45, 0.55, 0.65)]
         frames_to_check = []
 
@@ -180,7 +194,7 @@ class ScoreboardReader:
         if not frames_to_check:
             return None
 
-        # 1. Dacă utilizatorul a setat GEMINI_API_KEY, încercăm mai întâi Gemini Vision
+        # 1. Gemini Vision (banda de sus + colțul dreapta-jos)
         for fr in frames_to_check[1:4]:
             gem_res = self._detect_with_gemini(fr)
             if gem_res:
@@ -196,7 +210,7 @@ class ScoreboardReader:
                     "team_1_lab": None,
                 }
 
-        # 2. Altfel folosim EasyOCR 100% gratuit și offline pe zona tabelei de scor (top 18% din ecran)
+        # 2. Fallback EasyOCR (sus + colțul dreapta-jos pentru NBA)
         reader = self._get_easyocr()
         if reader is None:
             return None
@@ -206,32 +220,14 @@ class ScoreboardReader:
 
         for fr in frames_to_check:
             h, w, _ = fr.shape
-            top_crop = fr[0:int(h * 0.18), 0:w]
-            ocr_hits = reader.readtext(top_crop)
-
-            candidates = []
-            for bbox, text, conf in ocr_hits:
-                clean = re.sub(r"[^A-Za-z]", "", text).upper()
-                if len(clean) == 3 and clean not in IGNORED_TOKENS and conf >= 0.35:
-                    candidates = []
-                    for item in ocr_hits:
-                        if len(item) < 3:
-                            continue
-                        bbox, text, conf = item[0], item[1], float(item[2])
-                        clean = re.sub(r"[^A-Za-z]", "", str(text)).upper()
-                        if len(clean) == 3 and clean not in IGNORED_TOKENS and conf >= 0.35:
-                            pts = np.array(bbox, dtype=np.float32).reshape(-1, 2)
-                            x_center = float(np.mean(pts[:, 0]))
-                            lab_col = self._sample_adjacent_jersey_lab(top_crop, bbox)
-                            candidates.append((x_center, clean, lab_col))
-
-            # Sortăm de la stânga la dreapta (ex: ARS apoi LEE, sau BAR apoi PSG)
-            candidates.sort(key=lambda item: item[0])
-            if len(candidates) >= 2:
-                # Luăm primele două coduri distincte apropiate (tabela de scor)
-                c0 = candidates[0]
-                c1 = next((c for c in candidates[1:] if c[1] != c0[1] and (c[0] - c0[0]) < w * 0.45), None)
-                if c1 is not None:
+            crops = [
+                fr[0:int(h * 0.18), 0:w],
+                fr[int(h * 0.65):h, int(w * 0.55):w],
+            ]
+            for crop in crops:
+                res = self._scan_crop_with_easyocr(reader, crop, crop.shape[1])
+                if res is not None:
+                    c0, c1 = res
                     key = (c0[1], c1[1])
                     pair_votes[key] = pair_votes.get(key, 0) + 1
                     pair_labs.setdefault(key, {0: [], 1: []})
@@ -239,6 +235,7 @@ class ScoreboardReader:
                         pair_labs[key][0].append(c0[2])
                     if c1[2] is not None:
                         pair_labs[key][1].append(c1[2])
+                    break
 
         if not pair_votes:
             return None
@@ -267,10 +264,6 @@ class ScoreboardReader:
             end_frame: int | None = None,
             sample_every_sec: float = 8.0
     ) -> list[tuple[float, int, int]]:
-        """
-        Citește evoluția scorului din colțul stânga-sus al ecranului (ex. '0-0' -> '1-0')
-        la fiecare `sample_every_sec` secunde, folosind EasyOCR restricționat strict la cifre.
-        """
         reader = self._get_easyocr()
         if reader is None:
             return []
@@ -294,7 +287,6 @@ class ScoreboardReader:
                 break
 
             h, w, _ = frame.shape
-            # Crop doar pe zona tabelei (stânga-sus) -> mult mai rapid și fără zgomot
             top_crop = frame[0:int(h * 0.16), 0:int(w * 0.45)]
             ocr_hits = reader.readtext(top_crop, allowlist="0123456789-:")
 
