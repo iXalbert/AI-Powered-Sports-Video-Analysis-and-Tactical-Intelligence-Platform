@@ -798,17 +798,13 @@ class VideoAnalysisPipeline:
                 cx = float((xyxy[0] + xyxy[2]) / 2)
                 by = float(xyxy[3])
 
-                # Elimină spectatorii, antrenorii și banca de rezerve atunci când terenul este calibrat
-                if is_tactical and getattr(mapper, "has_dynamic_lock", False):
-                    is_indoor = any(k in sport.lower() for k in
-                                    ("baschet", "basketball", "handbal", "handball", "volei", "volleyball"))
-                    margin_x = 0.12 if is_indoor else 0.05
-                    margin_y = 0.12 if is_indoor else 0.06
+                is_indoor = any(
+                    k in sport.lower() for k in ("baschet", "basketball", "handbal", "handball", "volei", "volleyball"))
 
-                    # Elimină spectatorii, antrenorii și banca de rezerve atunci când terenul este calibrat
-                    if is_tactical and getattr(mapper, "has_dynamic_lock", False):
-                        if not mapper.is_inside_court(cx, by, margin_norm_x=margin_x, margin_norm_y=margin_y):
-                            continue
+                # Elimină spectatorii, antrenorii și banca de rezerve (doar pentru sporturi outdoor, unde homografia e precisă)
+                if is_tactical and getattr(mapper, "has_dynamic_lock", False) and not is_indoor:
+                    if not mapper.is_inside_court(cx, by, margin_norm_x=0.05, margin_norm_y=0.06):
+                        continue
 
                 raw_tid = int(p_tids_arr[i]) if p_tids_arr[i] is not None else None
                 tid = clean_id_map.setdefault(raw_tid, len(clean_id_map) + 1) if raw_tid is not None else None
